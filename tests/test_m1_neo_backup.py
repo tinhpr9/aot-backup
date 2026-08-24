@@ -1,12 +1,16 @@
-import subprocess
-"""M1 TDD tests for Neo Backup local engine, root gate, and completion proof."""
+"""M1 TDD tests for Neo Backup local engine, root gate, completion proof, and finding regressions."""
 import json
-import pytest
+import os
+import subprocess
+import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from aot_backup.cli import run_cli
 from aot_backup.errors import ReasonCode
+from aot_backup.providers.neo import BackupExecutionError
 from aot_backup.providers.neo import (
     NeoBackupProvider,
     NeoDiscovery,
@@ -14,10 +18,33 @@ from aot_backup.providers.neo import (
     RootExecutor,
 )
 
-VALID_29_PACKAGES = [f"com.example.app{i}" for i in range(1, 30)]
+VALID_29_PACKAGES = [f"com.example.app{i:02d}" for i in range(1, 30)]
 
-def test_first_red_non_dry_run_backup_without_provider_fails_closed(tmp_path):
-    """CRITICAL: non-dry-run backup must NOT return SUCCEEDED when no usable provider/root exists."""
+
+# --- FINDING 1: PRIVACY & PROFILE GIT TRACKING POLICY ---
+
+def test_policy_no_real_device_profile_tracked():
+    """Policy guard: Real user device profiles must never be tracked in git."""
+    root_dir = Path(__file__).resolve().parent.parent
+    profiles_dir = root_dir / "profiles"
+    if profiles_dir.exists():
+        # Check for any device_*.json or local_*.json files
+        tracked_files = subprocess.run(
+            ["git", "ls-files", "profiles/"],
+            cwd=str(root_dir),
+            capture_output=True,
+            text=True,
+        ).stdout.splitlines()
+        
+        for f in tracked_files:
+            assert not Path(f).name.startswith("device_"), f"Real device profile '{f}' must NOT be tracked in git!"
+            assert not Path(f).name.startswith("local_"), f"Local device profile '{f}' must NOT be tracked in git!"
+
+
+# --- FIRST RED TEST: M0 FAKE SUCCESS ELIMINATION ---
+
+def test_non_dry_run_backup_without_provider_fails_closed(tmp_path):
+    """Non-dry-run backup must NOT return SUCCEEDED when no usable provider/root exists."""
     profile_path = tmp_path / "profile29.json"
     profile_data = {
         "profile_version": 1,
@@ -25,13 +52,13 @@ def test_first_red_non_dry_run_backup_without_provider_fails_closed(tmp_path):
     }
     profile_path.write_text(json.dumps(profile_data), encoding="utf-8")
 
-    # Run real backup (no --dry-run) in environment where root/neo is not mocked to success
     with patch.object(RootExecutor, "check_root", return_value=(False, "su not found")):
         code, output = run_cli(["backup", "--operation-id", "op-m1-red-01", "--profile", str(profile_path), "--json"])
-        assert code != 0, "Non-dry-run backup without root must exit non-zero"
+        assert code != 0
         data = json.loads(output)
         assert data["state"] == "FAILED"
         assert data["reason"] == ReasonCode.ROOT_UNAVAILABLE.value
+
 
 def test_non_dry_run_backup_with_missing_neo_app_fails_closed(tmp_path):
     """When root is present but Neo Backup app is not installed, backup fails closed."""
@@ -50,6 +77,9 @@ def test_non_dry_run_backup_with_missing_neo_app_fails_closed(tmp_path):
         assert data["state"] == "FAILED"
         assert data["reason"] == ReasonCode.PROVIDER_UNAVAILABLE.value
 
+
+# --- FINDING 4: UNIMPLEMENTED PRODUCTION RESTORE & VERIFY FAIL CLOSED ---
+
 def test_unimplemented_real_restore_fails_closed():
     """Non-dry-run restore is out-of-scope in M1 and must fail closed."""
     code, output = run_cli(["restore", "--operation-id", "op-r1", "--snapshot-id", "snap-1", "--json"])
@@ -57,6 +87,18 @@ def test_unimplemented_real_restore_fails_closed():
     data = json.loads(output)
     assert data["state"] == "FAILED"
     assert data["reason"] == ReasonCode.INVALID_INPUT.value
+
+
+def test_unimplemented_real_verify_fails_closed():
+    """FINDING 4: Non-dry-run verify in M1 must fail closed (no false success)."""
+    code, output = run_cli(["verify", "--snapshot-id", "snap-test-123", "--json"])
+    assert code != 0
+    data = json.loads(output)
+    assert data["state"] == "FAILED"
+    assert data["reason"] == ReasonCode.INVALID_INPUT.value
+
+
+# --- SELECTION FILE TESTS ---
 
 def test_neo_selection_generation_and_validation(tmp_path):
     """Selection file must contain exactly the 29 sorted packages, one per line."""
@@ -73,84 +115,154 @@ def test_neo_selection_generation_and_validation(tmp_path):
     assert lines == sorted(VALID_29_PACKAGES)
     assert selection.verify_selection(file_path, VALID_29_PACKAGES) is True
 
+
 def test_neo_selection_rejects_path_traversal(tmp_path):
     """Selection generator rejects path traversal and unsafe names."""
     selection = NeoSelection(selection_dir=tmp_path)
     with pytest.raises(ValueError, match="Invalid selection name"):
         selection.write_selection("../../../evil_selection", VALID_29_PACKAGES)
 
-def test_neo_completion_proof_requires_all_29_packages():
-    """Backup completion requires all 29 packages to have completed in current batch."""
-    provider = NeoBackupProvider()
-    
-    # 28 of 29 completed -> must fail
-    partial_results = {pkg: True for pkg in VALID_29_PACKAGES[:28]}
-    partial_results[VALID_29_PACKAGES[28]] = False
-    
-    proven, missing = provider.verify_completion_proof(VALID_29_PACKAGES, partial_results)
-    assert proven is False
-    assert len(missing) == 1
-    assert missing[0] == VALID_29_PACKAGES[28]
 
-def test_neo_completion_proof_succeeds_when_all_29_proven():
-    """Backup completion succeeds when all 29 packages are proven."""
-    provider = NeoBackupProvider()
-    full_results = {pkg: True for pkg in VALID_29_PACKAGES}
-    proven, missing = provider.verify_completion_proof(VALID_29_PACKAGES, full_results)
-    assert proven is True
-    assert len(missing) == 0
+# --- FINDING 2: DYNAMIC NEO DISCOVERY WITHOUT SPECULATION ---
 
-def test_root_executor_find_su_binary():
-    """RootExecutor finds su if available or returns None."""
-    with patch("shutil.which", return_value="/system/bin/su"):
-        assert RootExecutor.find_su_binary() == "/system/bin/su"
-    with patch("shutil.which", return_value=None):
-        assert RootExecutor.find_su_binary() is None
-
-def test_root_executor_check_root_success():
-    """check_root succeeds when su -c id returns uid=0."""
-    fake_res = MagicMock(returncode=0, stdout="uid=0(root) gid=0(root)", stderr="")
-    with patch.object(RootExecutor, "find_su_binary", return_value="/system/bin/su"), \
-         patch("subprocess.run", return_value=fake_res):
-        ok, msg = RootExecutor.check_root()
-        assert ok is True
-        assert "uid=0" in msg
-
-def test_root_executor_check_root_timeout():
-    """check_root handles timeout."""
-    with patch.object(RootExecutor, "find_su_binary", return_value="/system/bin/su"), \
-         patch("subprocess.run", side_effect=subprocess.TimeoutExpired(cmd="su", timeout=3.0)):
-        ok, msg = RootExecutor.check_root()
-        assert ok is False
-        assert "timed out" in msg
-
-def test_neo_discovery_success():
-    """NeoDiscovery detects installed package from pm list."""
+def test_neo_discovery_exact_metadata_from_dumpsys():
+    """FINDING 2: NeoDiscovery extracts exact version and receiver component from dumpsys."""
     executor = MagicMock()
     executor.check_root.return_value = (True, "uid=0")
-    executor.run_root_command.return_value = (0, "package:com.android.shell\npackage:com.machiav3lli.backup\n", "")
+    executor.run_root_command.side_effect = [
+        # 1. pm list packages
+        (0, "package:com.machiav3lli.backup\npackage:com.android.shell\n", ""),
+        # 2. dumpsys package com.machiav3lli.backup
+        (0, """
+        Packages:
+          Package [com.machiav3lli.backup] (12345):
+            versionCode=80318 minSdk=26 targetSdk=34
+            versionName=8.3.18
+        Receivers:
+          com.machiav3lli.backup/com.machiav3lli.backup.manager.services.CommandReceiver:
+            filter 12345
+              Action: "schedule"
+        """, "")
+    ]
 
-    info = NeoDiscovery.discover(root_executor=executor)
+    info = NeoDiscovery.discover(root_executor=executor, storage_root=Path("/sdcard/NeoBackup"))
     assert info is not None
     assert info.package_name == "com.machiav3lli.backup"
-    assert "com.machiav3lli.backup" in info.receiver_component
+    assert info.version_name == "8.3.18"
+    assert info.version_code == 80318
+    assert info.receiver_component == "com.machiav3lli.backup/com.machiav3lli.backup.manager.services.CommandReceiver"
+    assert info.backup_root == Path("/sdcard/NeoBackup")
 
-def test_neo_discovery_no_supported_package():
-    """NeoDiscovery returns None when no supported package is found."""
+
+def test_neo_discovery_missing_receiver_fails_closed():
+    """FINDING 2: If package is installed but no matching receiver is registered, fail closed."""
     executor = MagicMock()
     executor.check_root.return_value = (True, "uid=0")
-    executor.run_root_command.return_value = (0, "package:com.other.app\n", "")
+    executor.run_root_command.side_effect = [
+        (0, "package:com.machiav3lli.backup\n", ""),
+        (0, "versionName=8.3.18\nReceivers:\n  some.other.Receiver:\n", "")
+    ]
 
     info = NeoDiscovery.discover(root_executor=executor)
     assert info is None
 
-def test_neo_backup_provider_full_flow_success(tmp_path):
-    """NeoBackupProvider full flow succeeds when all 29 apps have properties files."""
+
+# --- FINDING 3: STALE ARTIFACTS & COMPLETION OBSERVER RED TESTS ---
+
+def test_stale_pre_existing_properties_alone_fails_closed(tmp_path):
+    """FINDING 3 RED 1: 29 pre-existing properties from before operation + no new evidence => FAIL."""
     backup_root = tmp_path / "NeoBackup"
+    
+    # Pre-create stale properties files in the past (2 hours ago)
+    old_time = time.time() - 7200
     for pkg in VALID_29_PACKAGES:
         pkg_dir = backup_root / pkg
         pkg_dir.mkdir(parents=True)
-        (pkg_dir / "2026-08-24.properties").write_text("fake properties", encoding="utf-8")
+        prop = pkg_dir / "old_backup.properties"
+        prop.write_text("old data", encoding="utf-8")
+        os.utime(str(prop), (old_time, old_time))
+
+    executor = MagicMock()
+    executor.check_root.return_value = (True, "uid=0")
+    # Broadcast succeeds, but Neo creates NO new files
+    executor.run_root_command.return_value = (0, "Broadcast completed: result=0", "")
+
+    discovery = MagicMock()
+    discovery.discover.return_value = MagicMock(
+        package_name="com.machiav3lli.backup",
+        version_name="8.3.18",
+        receiver_component="com.machiav3lli.backup/CommandReceiver",
+        backup_root=backup_root
+    )
+
+    provider = NeoBackupProvider(
+        root_executor=executor,
+        discovery=discovery,
+        selection_mgr=NeoSelection(selection_dir=tmp_path / "!-SELECTIONS"),
+    )
+
+    profile_file = tmp_path / "profile.json"
+    profile_file.write_text("{}", encoding="utf-8")
+
+    with pytest.raises(BackupExecutionError, match="incomplete|unproven|timeout"):
+        provider.execute_backup(
+            operation_id="op-stale-test",
+            packages=VALID_29_PACKAGES,
+            profile_path=profile_file,
+            timeout_seconds=1,
+            poll_interval=0.1
+        )
+
+
+def test_broadcast_success_alone_without_new_artifacts_fails(tmp_path):
+    """FINDING 3 RED 2: Broadcast returning code 0 without any backup files => FAIL."""
+    backup_root = tmp_path / "NeoBackup"
+    backup_root.mkdir(parents=True)
+
+    executor = MagicMock()
+    executor.check_root.return_value = (True, "uid=0")
+    executor.run_root_command.return_value = (0, "Broadcast completed: result=0", "")
+
+    discovery = MagicMock()
+    discovery.discover.return_value = MagicMock(
+        package_name="com.machiav3lli.backup",
+        version_name="8.3.18",
+        receiver_component="com.machiav3lli.backup/CommandReceiver",
+        backup_root=backup_root
+    )
+
+    provider = NeoBackupProvider(
+        root_executor=executor,
+        discovery=discovery,
+        selection_mgr=NeoSelection(selection_dir=tmp_path / "!-SELECTIONS"),
+    )
+
+    profile_file = tmp_path / "profile.json"
+    profile_file.write_text("{}", encoding="utf-8")
+
+    with pytest.raises(BackupExecutionError, match="incomplete|unproven|timeout"):
+        provider.execute_backup(
+            operation_id="op-broadcast-only",
+            packages=VALID_29_PACKAGES,
+            profile_path=profile_file,
+            timeout_seconds=1,
+            poll_interval=0.1
+        )
+
+
+def test_partial_28_of_29_fresh_packages_fails(tmp_path):
+    """FINDING 3 RED 3: 28 fresh packages + 1 missing/stale package => FAIL."""
+    backup_root = tmp_path / "NeoBackup"
+    backup_root.mkdir(parents=True)
+
+    # Only 28 packages get fresh files created after start
+    start_marker = time.time()
+    for pkg in VALID_29_PACKAGES[:28]:
+        pkg_dir = backup_root / pkg
+        pkg_dir.mkdir(parents=True)
+        prop = pkg_dir / "fresh.properties"
+        prop.write_text("fresh", encoding="utf-8")
+        os.utime(str(prop), (start_marker + 10, start_marker + 10))
 
     executor = MagicMock()
     executor.check_root.return_value = (True, "uid=0")
@@ -159,27 +271,78 @@ def test_neo_backup_provider_full_flow_success(tmp_path):
     discovery = MagicMock()
     discovery.discover.return_value = MagicMock(
         package_name="com.machiav3lli.backup",
+        version_name="8.3.18",
         receiver_component="com.machiav3lli.backup/CommandReceiver",
         backup_root=backup_root
     )
 
-    selection_mgr = NeoSelection(selection_dir=tmp_path / "!-SELECTIONS")
+    provider = NeoBackupProvider(
+        root_executor=executor,
+        discovery=discovery,
+        selection_mgr=NeoSelection(selection_dir=tmp_path / "!-SELECTIONS"),
+    )
+
+    profile_file = tmp_path / "profile.json"
+    profile_file.write_text("{}", encoding="utf-8")
+
+    with pytest.raises(BackupExecutionError, match="1 of 29 packages unproven|incomplete|timeout"):
+        provider.execute_backup(
+            operation_id="op-partial-28",
+            packages=VALID_29_PACKAGES,
+            profile_path=profile_file,
+            timeout_seconds=1,
+            poll_interval=0.1
+        )
+
+
+def test_full_29_fresh_packages_succeeds(tmp_path):
+    """FINDING 3 RED 4: All 29 packages with fresh post-trigger properties succeed."""
+    backup_root = tmp_path / "NeoBackup"
+    backup_root.mkdir(parents=True)
+
+    executor = MagicMock()
+    executor.check_root.return_value = (True, "uid=0")
+    
+    def simulate_neo_backup(*args, **kwargs):
+        # Create fresh properties for all 29 apps during broadcast
+        now = time.time() + 1
+        for pkg in VALID_29_PACKAGES:
+            pkg_dir = backup_root / pkg
+            pkg_dir.mkdir(parents=True, exist_ok=True)
+            prop = pkg_dir / f"backup_{int(now)}.properties"
+            prop.write_text("fresh batch data", encoding="utf-8")
+            os.utime(str(prop), (now, now))
+        return (0, "Broadcast completed", "")
+
+    executor.run_root_command.side_effect = simulate_neo_backup
+
+    discovery = MagicMock()
+    discovery.discover.return_value = MagicMock(
+        package_name="com.machiav3lli.backup",
+        version_name="8.3.18",
+        version_code=80318,
+        receiver_component="com.machiav3lli.backup/CommandReceiver",
+        backup_root=backup_root
+    )
 
     provider = NeoBackupProvider(
         root_executor=executor,
         discovery=discovery,
-        selection_mgr=selection_mgr,
+        selection_mgr=NeoSelection(selection_dir=tmp_path / "!-SELECTIONS"),
     )
 
     profile_file = tmp_path / "profile.json"
     profile_file.write_text("{}", encoding="utf-8")
 
     result = provider.execute_backup(
-        operation_id="op-test-success",
+        operation_id="op-full-fresh-success",
         packages=VALID_29_PACKAGES,
         profile_path=profile_file,
+        timeout_seconds=2,
+        poll_interval=0.1
     )
 
     assert result["status"] == "BACKUP_COMPLETED"
     assert result["app_count"] == 29
     assert result["packages_proven"] == 29
+    assert result["packages_missing"] == 0

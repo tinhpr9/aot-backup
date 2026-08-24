@@ -21,3 +21,8 @@ venv/
 scratch/
 tmp/
 *.log
+
+# Device-local profiles and runtime state (Privacy gate)
+profiles/device_*.json
+profiles/local_*.json
+*.device.json

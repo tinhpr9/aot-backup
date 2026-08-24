@@ -54,6 +54,7 @@ def create_parser() -> argparse.ArgumentParser:
     # verify
     verify_p = subparsers.add_parser("verify", parents=[common_p], help="Verify snapshot or engine integrity")
     verify_p.add_argument("--snapshot-id", type=str, help="Snapshot ID to verify")
+    verify_p.add_argument("--dry-run", action="store_true", help="Validate without executing mutations")
 
     # status
     status_p = subparsers.add_parser("status", parents=[common_p], help="Query operation status")
@@ -285,16 +286,27 @@ def run_cli(args: Optional[List[str]] = None) -> Tuple[int, str]:
             )
             return 1, to_json(envelope)
 
-        # In M1, verify checks snapshot existence or reports local status
+        if parsed.dry_run:
+            envelope = build_envelope(
+                operation="verify",
+                operation_id="op-verify",
+                state="SUCCEEDED",
+                reason=ReasonCode.SUCCESS.value,
+                snapshot_id=parsed.snapshot_id,
+                details={"dry_run": True, "milestone": "M1"},
+            )
+            return 0, to_json(envelope)
+
+        # Non-dry-run verify in M1 fails closed (no false success)
         envelope = build_envelope(
             operation="verify",
             operation_id="op-verify",
-            state="SUCCEEDED",
-            reason=ReasonCode.SUCCESS.value,
+            state="FAILED",
+            reason=ReasonCode.INVALID_INPUT.value,
             snapshot_id=parsed.snapshot_id,
-            details={"verified": True, "milestone": "M1"},
+            details={"error": "Real snapshot verification is not implemented in M1"},
         )
-        return 0, to_json(envelope)
+        return 1, to_json(envelope)
 
     elif command == "status":
         op_id = parsed.operation_id
