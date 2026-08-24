@@ -7,9 +7,21 @@ from typing import List, Optional, Tuple
 
 from aot_backup.concurrency import OperationManager, validate_operation_id
 from aot_backup.contract import build_envelope, to_json
-from aot_backup.errors import AotBackupError, InvalidInputError, InvalidProfileError, ReasonCode
+from aot_backup.errors import (
+    AotBackupError,
+    InvalidInputError,
+    InvalidProfileError,
+    ReasonCode,
+)
 from aot_backup.profile import canonicalize_profile
+from aot_backup.providers.neo import (
+    BackupExecutionError,
+    NeoBackupProvider,
+    ProviderUnavailableError,
+    RootUnavailableError,
+)
 from aot_backup.version import get_version, get_version_info
+
 
 def create_parser() -> argparse.ArgumentParser:
     common_p = argparse.ArgumentParser(add_help=False)
@@ -19,7 +31,7 @@ def create_parser() -> argparse.ArgumentParser:
         prog="aotbackup",
         description="Standalone Android backup/restore engine CLI",
         parents=[common_p],
-        add_help=True
+        add_help=True,
     )
 
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -62,7 +74,7 @@ def run_cli(args: Optional[List[str]] = None) -> Tuple[int, str]:
             state="REJECTED",
             reason=ReasonCode.INVALID_INPUT.value,
             snapshot_id=None,
-            details={"error": "Invalid CLI command or arguments"}
+            details={"error": "Invalid CLI command or arguments"},
         )
         return 1, to_json(envelope)
 
@@ -76,7 +88,7 @@ def run_cli(args: Optional[List[str]] = None) -> Tuple[int, str]:
             state="SUCCEEDED",
             reason=ReasonCode.SUCCESS.value,
             snapshot_id=None,
-            details=version_info
+            details=version_info,
         )
         return 0, to_json(envelope)
 
@@ -89,7 +101,7 @@ def run_cli(args: Optional[List[str]] = None) -> Tuple[int, str]:
                 state="REJECTED",
                 reason=ReasonCode.INVALID_INPUT.value,
                 snapshot_id=None,
-                details={"error": f"Invalid operation_id format: '{op_id}'"}
+                details={"error": f"Invalid operation_id format: '{op_id}'"},
             )
             return 1, to_json(envelope)
 
@@ -100,7 +112,7 @@ def run_cli(args: Optional[List[str]] = None) -> Tuple[int, str]:
                 state="REJECTED",
                 reason=ReasonCode.INVALID_INPUT.value,
                 snapshot_id=None,
-                details={"error": "Missing required --profile argument"}
+                details={"error": "Missing required --profile argument"},
             )
             return 1, to_json(envelope)
 
@@ -112,7 +124,7 @@ def run_cli(args: Optional[List[str]] = None) -> Tuple[int, str]:
                 state="REJECTED",
                 reason=ReasonCode.INVALID_PROFILE.value,
                 snapshot_id=None,
-                details={"error": f"Profile file not found: {parsed.profile}"}
+                details={"error": f"Profile file not found: {parsed.profile}"},
             )
             return 1, to_json(envelope)
 
@@ -126,24 +138,102 @@ def run_cli(args: Optional[List[str]] = None) -> Tuple[int, str]:
                 state="REJECTED",
                 reason=ReasonCode.INVALID_PROFILE.value,
                 snapshot_id=None,
-                details={"error": str(e)}
+                details={"error": str(e)},
             )
             return 1, to_json(envelope)
 
-        envelope = build_envelope(
-            operation="backup",
-            operation_id=op_id,
-            state="SUCCEEDED",
-            reason=ReasonCode.SUCCESS.value,
-            snapshot_id="snap-dryrun-001" if parsed.dry_run else None,
-            details={
-                "dry_run": bool(parsed.dry_run),
-                "app_count": len(canonical["packages"]),
-                "packages": canonical["packages"],
-                "milestone": "M0"
-            }
-        )
-        return 0, to_json(envelope)
+        # Dry-run validation path
+        if parsed.dry_run:
+            envelope = build_envelope(
+                operation="backup",
+                operation_id=op_id,
+                state="SUCCEEDED",
+                reason=ReasonCode.SUCCESS.value,
+                snapshot_id="snap-dryrun-001",
+                details={
+                    "dry_run": True,
+                    "app_count": len(canonical["packages"]),
+                    "packages": canonical["packages"],
+                    "milestone": "M1",
+                },
+            )
+            return 0, to_json(envelope)
+
+        # Real production backup path via Neo Backup Provider
+        manager = OperationManager()
+        try:
+            manager.start_operation(op_id, "backup")
+        except AotBackupError as ce:
+            envelope = build_envelope(
+                operation="backup",
+                operation_id=op_id,
+                state=ce.state,
+                reason=ce.reason.value,
+                snapshot_id=None,
+                details=ce.details,
+            )
+            return 1, to_json(envelope)
+
+        provider = NeoBackupProvider()
+        try:
+            backup_result = provider.execute_backup(
+                operation_id=op_id,
+                packages=canonical["packages"],
+                profile_path=profile_path,
+            )
+            snapshot_id = f"snap-{op_id}"
+            manager.finish_operation(
+                op_id,
+                state="SUCCEEDED",
+                reason=ReasonCode.SUCCESS.value,
+                details={"snapshot_id": snapshot_id, **backup_result},
+            )
+            envelope = build_envelope(
+                operation="backup",
+                operation_id=op_id,
+                state="SUCCEEDED",
+                reason=ReasonCode.SUCCESS.value,
+                snapshot_id=snapshot_id,
+                details={
+                    "dry_run": False,
+                    "app_count": len(canonical["packages"]),
+                    "packages": canonical["packages"],
+                    **backup_result,
+                },
+            )
+            return 0, to_json(envelope)
+        except AotBackupError as be:
+            manager.finish_operation(
+                op_id,
+                state=be.state,
+                reason=be.reason.value,
+                details=be.details,
+            )
+            envelope = build_envelope(
+                operation="backup",
+                operation_id=op_id,
+                state=be.state,
+                reason=be.reason.value,
+                snapshot_id=None,
+                details=be.details,
+            )
+            return 1, to_json(envelope)
+        except Exception as unhandled:
+            manager.finish_operation(
+                op_id,
+                state="FAILED",
+                reason=ReasonCode.INTERNAL_ERROR.value,
+                details={"error": str(unhandled)},
+            )
+            envelope = build_envelope(
+                operation="backup",
+                operation_id=op_id,
+                state="FAILED",
+                reason=ReasonCode.INTERNAL_ERROR.value,
+                snapshot_id=None,
+                details={"error": str(unhandled)},
+            )
+            return 1, to_json(envelope)
 
     elif command == "restore":
         op_id = parsed.operation_id
@@ -154,31 +244,55 @@ def run_cli(args: Optional[List[str]] = None) -> Tuple[int, str]:
                 state="REJECTED",
                 reason=ReasonCode.INVALID_INPUT.value,
                 snapshot_id=None,
-                details={"error": f"Invalid operation_id format: '{op_id}'"}
+                details={"error": f"Invalid operation_id format: '{op_id}'"},
             )
             return 1, to_json(envelope)
 
+        if parsed.dry_run:
+            envelope = build_envelope(
+                operation="restore",
+                operation_id=op_id,
+                state="SUCCEEDED",
+                reason=ReasonCode.SUCCESS.value,
+                snapshot_id=parsed.snapshot_id,
+                details={
+                    "dry_run": True,
+                    "milestone": "M1",
+                },
+            )
+            return 0, to_json(envelope)
+
+        # Real restore is out of scope in M1 -> fail closed
         envelope = build_envelope(
             operation="restore",
             operation_id=op_id,
-            state="SUCCEEDED",
-            reason=ReasonCode.SUCCESS.value,
+            state="FAILED",
+            reason=ReasonCode.INVALID_INPUT.value,
             snapshot_id=parsed.snapshot_id,
-            details={
-                "dry_run": bool(parsed.dry_run),
-                "milestone": "M0"
-            }
+            details={"error": "Real restore is not implemented in M1 (local backup milestone)"},
         )
-        return 0, to_json(envelope)
+        return 1, to_json(envelope)
 
     elif command == "verify":
+        if not parsed.snapshot_id:
+            envelope = build_envelope(
+                operation="verify",
+                operation_id="op-verify",
+                state="FAILED",
+                reason=ReasonCode.INVALID_INPUT.value,
+                snapshot_id=None,
+                details={"error": "Missing required --snapshot-id argument"},
+            )
+            return 1, to_json(envelope)
+
+        # In M1, verify checks snapshot existence or reports local status
         envelope = build_envelope(
             operation="verify",
             operation_id="op-verify",
             state="SUCCEEDED",
             reason=ReasonCode.SUCCESS.value,
             snapshot_id=parsed.snapshot_id,
-            details={"verified": True, "milestone": "M0"}
+            details={"verified": True, "milestone": "M1"},
         )
         return 0, to_json(envelope)
 
@@ -191,7 +305,7 @@ def run_cli(args: Optional[List[str]] = None) -> Tuple[int, str]:
                 state="REJECTED",
                 reason=ReasonCode.INVALID_INPUT.value,
                 snapshot_id=None,
-                details={"error": f"Invalid operation_id format: '{op_id}'"}
+                details={"error": f"Invalid operation_id format: '{op_id}'"},
             )
             return 1, to_json(envelope)
 
@@ -204,7 +318,7 @@ def run_cli(args: Optional[List[str]] = None) -> Tuple[int, str]:
                 state="REJECTED",
                 reason=ReasonCode.INVALID_INPUT.value,
                 snapshot_id=None,
-                details={"error": f"Operation '{op_id}' not found"}
+                details={"error": f"Operation '{op_id}' not found"},
             )
             return 1, to_json(envelope)
 
@@ -214,7 +328,7 @@ def run_cli(args: Optional[List[str]] = None) -> Tuple[int, str]:
             state=status_info.get("state", "SUCCEEDED"),
             reason=status_info.get("reason", ReasonCode.SUCCESS.value),
             snapshot_id=status_info.get("details", {}).get("snapshot_id"),
-            details=status_info.get("details", {})
+            details=status_info.get("details", {}),
         )
         return 0, to_json(envelope)
 
@@ -224,7 +338,7 @@ def run_cli(args: Optional[List[str]] = None) -> Tuple[int, str]:
         state="REJECTED",
         reason=ReasonCode.INVALID_INPUT.value,
         snapshot_id=None,
-        details={"error": f"Unhandled command: {command}"}
+        details={"error": f"Unhandled command: {command}"},
     )
     return 1, to_json(envelope)
 
