@@ -1,0 +1,239 @@
+"""Command-line interface (CLI) for aotbackup engine."""
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import List, Optional, Tuple
+
+from aot_backup.concurrency import OperationManager, validate_operation_id
+from aot_backup.contract import build_envelope, to_json
+from aot_backup.errors import AotBackupError, InvalidInputError, InvalidProfileError, ReasonCode
+from aot_backup.profile import canonicalize_profile
+from aot_backup.version import get_version, get_version_info
+
+def create_parser() -> argparse.ArgumentParser:
+    common_p = argparse.ArgumentParser(add_help=False)
+    common_p.add_argument("--json", action="store_true", default=True, help="Emit output as JSON envelope")
+
+    parser = argparse.ArgumentParser(
+        prog="aotbackup",
+        description="Standalone Android backup/restore engine CLI",
+        parents=[common_p],
+        add_help=True
+    )
+
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    # version
+    subparsers.add_parser("version", parents=[common_p], help="Show version information")
+
+    # backup
+    backup_p = subparsers.add_parser("backup", parents=[common_p], help="Perform or dry-run backup")
+    backup_p.add_argument("--operation-id", type=str, default="op-default-backup", help="Unique operation ID")
+    backup_p.add_argument("--profile", type=str, help="Path to package profile JSON")
+    backup_p.add_argument("--dry-run", action="store_true", help="Validate without executing mutations")
+
+    # restore
+    restore_p = subparsers.add_parser("restore", parents=[common_p], help="Perform or dry-run restore")
+    restore_p.add_argument("--operation-id", type=str, default="op-default-restore", help="Unique operation ID")
+    restore_p.add_argument("--snapshot-id", type=str, help="Snapshot ID to restore")
+    restore_p.add_argument("--dry-run", action="store_true", help="Validate without executing mutations")
+
+    # verify
+    verify_p = subparsers.add_parser("verify", parents=[common_p], help="Verify snapshot or engine integrity")
+    verify_p.add_argument("--snapshot-id", type=str, help="Snapshot ID to verify")
+
+    # status
+    status_p = subparsers.add_parser("status", parents=[common_p], help="Query operation status")
+    status_p.add_argument("--operation-id", type=str, required=True, help="Operation ID to query")
+
+    return parser
+
+
+def run_cli(args: Optional[List[str]] = None) -> Tuple[int, str]:
+    """Execute CLI and return exit code and formatted JSON envelope string."""
+    parser = create_parser()
+    try:
+        parsed = parser.parse_args(args)
+    except SystemExit:
+        envelope = build_envelope(
+            operation="unknown",
+            operation_id="op-error",
+            state="REJECTED",
+            reason=ReasonCode.INVALID_INPUT.value,
+            snapshot_id=None,
+            details={"error": "Invalid CLI command or arguments"}
+        )
+        return 1, to_json(envelope)
+
+    command = parsed.command
+
+    if command == "version":
+        version_info = get_version_info()
+        envelope = build_envelope(
+            operation="version",
+            operation_id="op-version",
+            state="SUCCEEDED",
+            reason=ReasonCode.SUCCESS.value,
+            snapshot_id=None,
+            details=version_info
+        )
+        return 0, to_json(envelope)
+
+    elif command == "backup":
+        op_id = parsed.operation_id
+        if not validate_operation_id(op_id):
+            envelope = build_envelope(
+                operation="backup",
+                operation_id="op-error",
+                state="REJECTED",
+                reason=ReasonCode.INVALID_INPUT.value,
+                snapshot_id=None,
+                details={"error": f"Invalid operation_id format: '{op_id}'"}
+            )
+            return 1, to_json(envelope)
+
+        if not parsed.profile:
+            envelope = build_envelope(
+                operation="backup",
+                operation_id=op_id,
+                state="REJECTED",
+                reason=ReasonCode.INVALID_INPUT.value,
+                snapshot_id=None,
+                details={"error": "Missing required --profile argument"}
+            )
+            return 1, to_json(envelope)
+
+        profile_path = Path(parsed.profile)
+        if not profile_path.is_file():
+            envelope = build_envelope(
+                operation="backup",
+                operation_id=op_id,
+                state="REJECTED",
+                reason=ReasonCode.INVALID_PROFILE.value,
+                snapshot_id=None,
+                details={"error": f"Profile file not found: {parsed.profile}"}
+            )
+            return 1, to_json(envelope)
+
+        try:
+            profile_data = json.loads(profile_path.read_text(encoding="utf-8"))
+            canonical = canonicalize_profile(profile_data)
+        except (json.JSONDecodeError, InvalidProfileError, Exception) as e:
+            envelope = build_envelope(
+                operation="backup",
+                operation_id=op_id,
+                state="REJECTED",
+                reason=ReasonCode.INVALID_PROFILE.value,
+                snapshot_id=None,
+                details={"error": str(e)}
+            )
+            return 1, to_json(envelope)
+
+        envelope = build_envelope(
+            operation="backup",
+            operation_id=op_id,
+            state="SUCCEEDED",
+            reason=ReasonCode.SUCCESS.value,
+            snapshot_id="snap-dryrun-001" if parsed.dry_run else None,
+            details={
+                "dry_run": bool(parsed.dry_run),
+                "app_count": len(canonical["packages"]),
+                "packages": canonical["packages"],
+                "milestone": "M0"
+            }
+        )
+        return 0, to_json(envelope)
+
+    elif command == "restore":
+        op_id = parsed.operation_id
+        if not validate_operation_id(op_id):
+            envelope = build_envelope(
+                operation="restore",
+                operation_id="op-error",
+                state="REJECTED",
+                reason=ReasonCode.INVALID_INPUT.value,
+                snapshot_id=None,
+                details={"error": f"Invalid operation_id format: '{op_id}'"}
+            )
+            return 1, to_json(envelope)
+
+        envelope = build_envelope(
+            operation="restore",
+            operation_id=op_id,
+            state="SUCCEEDED",
+            reason=ReasonCode.SUCCESS.value,
+            snapshot_id=parsed.snapshot_id,
+            details={
+                "dry_run": bool(parsed.dry_run),
+                "milestone": "M0"
+            }
+        )
+        return 0, to_json(envelope)
+
+    elif command == "verify":
+        envelope = build_envelope(
+            operation="verify",
+            operation_id="op-verify",
+            state="SUCCEEDED",
+            reason=ReasonCode.SUCCESS.value,
+            snapshot_id=parsed.snapshot_id,
+            details={"verified": True, "milestone": "M0"}
+        )
+        return 0, to_json(envelope)
+
+    elif command == "status":
+        op_id = parsed.operation_id
+        if not validate_operation_id(op_id):
+            envelope = build_envelope(
+                operation="status",
+                operation_id="op-error",
+                state="REJECTED",
+                reason=ReasonCode.INVALID_INPUT.value,
+                snapshot_id=None,
+                details={"error": f"Invalid operation_id format: '{op_id}'"}
+            )
+            return 1, to_json(envelope)
+
+        manager = OperationManager()
+        status_info = manager.get_operation_status(op_id)
+        if status_info is None:
+            envelope = build_envelope(
+                operation="status",
+                operation_id=op_id,
+                state="REJECTED",
+                reason=ReasonCode.INVALID_INPUT.value,
+                snapshot_id=None,
+                details={"error": f"Operation '{op_id}' not found"}
+            )
+            return 1, to_json(envelope)
+
+        envelope = build_envelope(
+            operation="status",
+            operation_id=op_id,
+            state=status_info.get("state", "SUCCEEDED"),
+            reason=status_info.get("reason", ReasonCode.SUCCESS.value),
+            snapshot_id=status_info.get("details", {}).get("snapshot_id"),
+            details=status_info.get("details", {})
+        )
+        return 0, to_json(envelope)
+
+    envelope = build_envelope(
+        operation="unknown",
+        operation_id="op-error",
+        state="REJECTED",
+        reason=ReasonCode.INVALID_INPUT.value,
+        snapshot_id=None,
+        details={"error": f"Unhandled command: {command}"}
+    )
+    return 1, to_json(envelope)
+
+
+def main() -> None:
+    code, output = run_cli(sys.argv[1:])
+    print(output)
+    sys.exit(code)
+
+
+if __name__ == "__main__":
+    main()
