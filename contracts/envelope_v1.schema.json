@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AotBackupEnvelopeV1",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "operation",
+    "operation_id",
+    "state",
+    "reason",
+    "snapshot_id",
+    "details"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "operation": {
+      "type": "string",
+      "enum": ["backup", "restore", "verify", "status", "version"]
+    },
+    "operation_id": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9_-]{1,64}$"
+    },
+    "state": {
+      "type": "string",
+      "enum": ["QUEUED", "IN_PROGRESS", "SUCCEEDED", "FAILED", "REJECTED"]
+    },
+    "reason": {
+      "type": "string",
+      "enum": [
+        "SUCCESS",
+        "INVALID_INPUT",
+        "INVALID_PROFILE",
+        "PROVIDER_UNAVAILABLE",
+        "ROOT_UNAVAILABLE",
+        "BACKUP_FAILED",
+        "INTEGRITY_FAILED",
+        "CLOUD_FAILED",
+        "RESTORE_FAILED",
+        "VERIFY_FAILED",
+        "BUSY",
+        "ALREADY_RUNNING",
+        "TIMEOUT",
+        "INTERNAL_ERROR"
+      ]
+    },
+    "snapshot_id": {
+      "type": ["string", "null"],
+      "pattern": "^[a-zA-Z0-9._-]{1,128}$"
+    },
+    "details": {
+      "type": "object",
+      "additionalProperties": true
+    }
+  }
+}
