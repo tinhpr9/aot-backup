@@ -1,19 +1,22 @@
 """Follow-up regression coverage for CURRENT PR #6 fail-closed gaps.
 
-These tests are committed with the GitHub-only repair batch. They intentionally
-remain unexecuted until a non-Termux executor is available.
+The suite is designed to run on GitHub-hosted Linux CI. Android-only command
+edges are mocked explicitly while filesystem transaction behavior still uses
+real temporary directories where that improves the proof.
 """
 from __future__ import annotations
 
 import hashlib
 import io
 import json
+import subprocess
 import tarfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from aot_backup.apk import PackageApkManager
 from aot_backup.providers.native import NativeTarProvider
 from aot_backup.providers.neo import BackupExecutionError
 from aot_backup.restore import RestoreExecutionError, SafeRestoreEngine
@@ -199,3 +202,122 @@ def test_staging_prepare_failure_rolls_back_fresh_install(tmp_path):
             engine.execute_restore("op-stage-prep", "snap-stage-prep")
 
     assert any("pm uninstall" in cmd for cmd in commands)
+
+
+def test_fresh_install_requires_exact_post_install_split_topology(tmp_path):
+    """A committed split install must fail if PackageManager reports a different split set."""
+    pkg = "com.example.splitfresh"
+    base = tmp_path / "base.apk"
+    split = tmp_path / "split_config.arm64_v8a.apk"
+    base.write_bytes(b"base")
+    split.write_bytes(b"split")
+
+    root = MagicMock()
+    root.run_root_command.side_effect = [
+        (0, "Success: created install session 44\n", ""),
+        (0, "Success\n", ""),
+        (0, "Success\n", ""),
+        (0, "Success\n", ""),
+    ]
+    manager = PackageApkManager(root_executor=root)
+
+    with patch("aot_backup.apk.parse_package_name_from_apk", return_value=pkg), patch.object(
+        manager,
+        "discover_package_apks",
+        return_value=(
+            True,
+            "installed",
+            {
+                "package_name": pkg,
+                "version_code": 100,
+                "version_name": "1.0.0",
+                "signing_cert_sha256": "cert-a",
+                "split_apk_paths": [],
+            },
+        ),
+    ):
+        ok, message = manager.install_package(
+            package_name=pkg,
+            base_apk=base,
+            split_apks=[split],
+            expected_version_code=100,
+            expected_version_name="1.0.0",
+            expected_signing_cert="cert-a",
+        )
+
+    assert ok is False
+    assert "split" in message.lower() and "topology" in message.lower()
+
+
+def test_failed_post_install_verification_is_rolled_back_as_fresh_install(tmp_path):
+    """If install mutated the device but post-install proof fails, rollback must uninstall it."""
+    storage = tmp_path / "storage"
+    data_root = tmp_path / "data"
+    data_root.mkdir(parents=True)
+    _snapshot(storage, "snap-post-install-fail")
+
+    root = MagicMock()
+    root.check_root.return_value = (True, "uid=0")
+    commands: list[str] = []
+
+    def run(cmd, *args, **kwargs):
+        commands.append(cmd)
+        if "test -e" in cmd:
+            return (0, "0\n", "")
+        if "pm uninstall" in cmd:
+            return (0, "Success\n", "")
+        return (0, "", "")
+
+    root.run_root_command.side_effect = run
+    engine = SafeRestoreEngine(root_executor=root, storage_root=storage, data_roots=[data_root])
+
+    discover_results = [
+        (False, "absent", {}),
+        (True, "installed-but-unverified", {"package_name": "com.example.app"}),
+        (False, "absent-after-uninstall", {}),
+    ]
+
+    with patch.object(engine.verifier, "verify_snapshot", return_value=(
+        True,
+        "ok",
+        {"manifest_path": str(storage / "snap-post-install-fail" / "manifest.json")},
+    )), patch.object(engine.apk_manager, "discover_package_apks", side_effect=discover_results), patch.object(
+        engine.apk_manager,
+        "install_package",
+        return_value=(False, "Post-install versionCode mismatch"),
+    ):
+        with pytest.raises(RestoreExecutionError) as exc:
+            engine.execute_restore("op-post-install-fail", "snap-post-install-fail")
+
+    assert "versioncode mismatch" in str(exc.value).lower()
+    assert any("pm uninstall" in cmd for cmd in commands)
+
+
+def test_restore_force_stop_failure_fails_before_live_data_commit(tmp_path):
+    """Restore must not swap live data if app quiescence cannot be established."""
+    storage = tmp_path / "storage"
+    data_root = tmp_path / "data"
+    live = data_root / "com.example.app"
+    live.mkdir(parents=True)
+    (live / "old.txt").write_text("old", encoding="utf-8")
+    _snapshot(storage, "snap-restore-stop")
+
+    root = MagicMock()
+    root.check_root.return_value = (True, "uid=0")
+
+    def run(cmd, *args, **kwargs):
+        if "/system/bin/am force-stop" in cmd:
+            return (1, "", "activity manager failed")
+        res = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True)
+        return (res.returncode, res.stdout, res.stderr)
+
+    root.run_root_command.side_effect = run
+    engine = SafeRestoreEngine(root_executor=root, storage_root=storage, data_roots=[data_root])
+
+    with patch.object(engine.apk_manager, "discover_package_apks", return_value=(False, "absent", {})):
+        with pytest.raises(RestoreExecutionError) as exc:
+            engine.execute_restore("op-restore-stop", "snap-restore-stop")
+
+    assert "quiesce" in str(exc.value).lower()
+    assert (live / "old.txt").read_text(encoding="utf-8") == "old"
+    assert not (live / "data.txt").exists()
