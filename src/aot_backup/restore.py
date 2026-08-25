@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from aot_backup.apk import PackageApkManager
 from aot_backup.errors import AotBackupError, ReasonCode
 from aot_backup.providers.native import DEFAULT_DATA_ROOTS, DEFAULT_STORAGE_ROOT
 from aot_backup.providers.neo import (
@@ -52,6 +53,7 @@ class SafeRestoreEngine:
         self.storage_root = storage_root or DEFAULT_STORAGE_ROOT
         self.data_roots = data_roots or DEFAULT_DATA_ROOTS
         self.verifier = SnapshotVerifier(storage_root=self.storage_root)
+        self.apk_manager = PackageApkManager(root_executor=self.root_executor)
 
     def resolve_target_data_dir(self, package_name: str) -> Path:
         """Determine the canonical data directory destination for a package."""
@@ -124,15 +126,51 @@ class SafeRestoreEngine:
 
         restored_packages: list[str] = []
         rolled_back_packages: list[str] = []
+        packages_installed: list[str] = []
 
         # 4. Transactional Per-Package Restore
         for pkg in target_packages:
             pkg_archive_entry = archives_map[pkg]
+            apk_payload = pkg_archive_entry.get("apk_payload") or manifest_data.get("packages_apk", {}).get(pkg)
+
+            target_live_dir = self.resolve_target_data_dir(pkg)
+
+            # Check if package is installed on the target device
+            is_pkg_installed, _, _ = self.apk_manager.discover_package_apks(pkg)
+            if not is_pkg_installed and not target_live_dir.exists():
+                if not apk_payload or not apk_payload.get("has_apk"):
+                    raise RestoreExecutionError(
+                        f"Package '{pkg}' is not installed on device and snapshot is DATA_ONLY. Fresh install requires install-capable snapshot.",
+                        details={"package": pkg, "reason": "package_uninstalled_data_only"},
+                    )
+
+                # Execute package installation from snapshot
+                base_apk_path = Path(apk_payload["base_apk"]["file"])
+                if not base_apk_path.is_absolute():
+                    base_apk_path = manifest_file.parent / base_apk_path
+
+                split_apk_paths: list[Path] = []
+                for s in apk_payload.get("split_apks", []):
+                    sp = Path(s["file"])
+                    if not sp.is_absolute():
+                        sp = manifest_file.parent / sp
+                    split_apk_paths.append(sp)
+
+                inst_success, inst_msg = self.apk_manager.install_package(
+                    package_name=pkg,
+                    base_apk=base_apk_path,
+                    split_apks=split_apk_paths,
+                )
+                if not inst_success:
+                    raise RestoreExecutionError(
+                        f"Failed to install package '{pkg}' from snapshot: {inst_msg}",
+                        details={"package": pkg, "error": inst_msg},
+                    )
+                packages_installed.append(pkg)
+
             archive_path = Path(pkg_archive_entry["file"])
             if not archive_path.is_absolute():
                 archive_path = manifest_file.parent / archive_path
-
-            target_live_dir = self.resolve_target_data_dir(pkg)
             parent_dir = target_live_dir.parent
             parent_dir.mkdir(parents=True, exist_ok=True)
 
@@ -255,5 +293,6 @@ class SafeRestoreEngine:
             "snapshot_id": snapshot_id,
             "app_count": len(restored_packages),
             "packages_restored": restored_packages,
+            "packages_installed": packages_installed,
             "packages_rolled_back": rolled_back_packages,
         }
