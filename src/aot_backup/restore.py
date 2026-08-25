@@ -272,6 +272,10 @@ class SafeRestoreEngine:
                         expected_signing_cert=apk_payload.get("signing_cert_sha256"),
                     )
                     if not inst_success:
+                        post_install_found, _, _ = self.apk_manager.discover_package_apks(pkg)
+                        if post_install_found:
+                            package_installed_by_this_tx = True
+                            packages_installed.append(pkg)
                         raise RestoreExecutionError(
                             f"Failed to install package '{pkg}' from snapshot: {inst_msg}",
                             details={"package": pkg, "error": inst_msg},
@@ -313,9 +317,18 @@ class SafeRestoreEngine:
                         details={"package": pkg, "staged_path": str(staged_pkg_data)},
                     )
 
-                self.root_executor.run_root_command(
+                c_stop, _, e_stop = self.root_executor.run_root_command(
                     f"/system/bin/am force-stop {shlex.quote(pkg)}"
                 )
+                if c_stop != 0:
+                    raise RestoreExecutionError(
+                        f"Failed to quiesce package '{pkg}' before restore: {sanitize_string(e_stop)}",
+                        details={
+                            "package": pkg,
+                            "error": sanitize_string(e_stop),
+                            "reason": "quiescence_failed",
+                        },
+                    )
 
                 live_before_commit = self._root_path_exists(target_live_dir, "pre-commit live data")
 
