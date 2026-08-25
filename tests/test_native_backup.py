@@ -239,12 +239,11 @@ def test_native_provider_executes_rooted_worker_for_cross_app_backup(tmp_path):
     mock_executor = MagicMock()
     mock_executor.check_root.return_value = (True, "uid=0")
     
-    # Simulate RootExecutor executing the root archiving worker
+    # Simulate RootExecutor executing the root command via real shell
     def fake_run_root(cmd, timeout=30.0):
         assert "com.other.app" in cmd
-        # Execute the python worker command directly to simulate root worker success
         import subprocess
-        res = subprocess.run(["python3", "-c", cmd], capture_output=True, text=True)
+        res = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True)
         return res.returncode, res.stdout, res.stderr
         
     mock_executor.run_root_command.side_effect = fake_run_root
@@ -269,4 +268,101 @@ def test_native_provider_executes_rooted_worker_for_cross_app_backup(tmp_path):
         assert res["archive_backend"] == "pax_tar"
         assert res["packages_proven"] == 1
         assert mock_executor.run_root_command.called
+
+
+def test_native_provider_root_worker_rejects_malicious_package_name(tmp_path):
+    """ADVERSARIAL TEST 1: Malicious package names with shell injection syntax must be rejected."""
+    provider = NativeTarProvider(
+        root_executor=MagicMock(check_root=MagicMock(return_value=(True, "uid=0"))),
+        storage_root=tmp_path / "storage",
+        data_roots=[tmp_path / "data"],
+    )
+    
+    malicious_names = [
+        "com.foo; rm -rf /",
+        "com.foo.$(whoami)",
+        "com.foo`id`",
+        "com.foo&&ls",
+        "../../../etc/passwd",
+    ]
+    
+    for bad_pkg in malicious_names:
+        assert provider.resolve_package_data_dir(bad_pkg) is None
+        with pytest.raises(BackupExecutionError):
+            provider._archive_via_root_worker(
+                bad_pkg,
+                tmp_path / "data" / "dummy",
+                tmp_path / "storage" / "dummy.tar.gz",
+            )
+
+
+def test_native_provider_root_worker_path_arguments_safe_from_shell_injection(tmp_path):
+    """ADVERSARIAL TEST 2: Path arguments containing spaces and quotes must be safely quoted without shell execution."""
+    src_data = tmp_path / "data with space & 'quote'" / "com.space.app"
+    src_data.mkdir(parents=True)
+    (src_data / "file.txt").write_text("space test content", encoding="utf-8")
+    
+    dest_archive = tmp_path / "storage with space" / "archive '1'.tar.gz"
+    dest_archive.parent.mkdir(parents=True)
+    
+    # Real RootExecutor with sh execution
+    mock_executor = MagicMock()
+    mock_executor.check_root.return_value = (True, "uid=0")
+    
+    def run_real_sh(cmd, timeout=30.0):
+        import subprocess
+        res = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True)
+        return res.returncode, res.stdout, res.stderr
+        
+    mock_executor.run_root_command.side_effect = run_real_sh
+    
+    provider = NativeTarProvider(
+        root_executor=mock_executor,
+        storage_root=tmp_path / "storage with space",
+        data_roots=[tmp_path / "data with space & 'quote'"],
+    )
+    
+    digest, size, count = provider._archive_via_root_worker("com.space.app", src_data, dest_archive)
+    assert dest_archive.exists()
+    assert count == 1
+    assert len(digest) == 64
+
+
+def test_native_provider_root_worker_nonzero_exit_fails_closed(tmp_path):
+    """ADVERSARIAL TEST 3: Root worker non-zero exit must raise BackupExecutionError and clean up temp files."""
+    mock_executor = MagicMock()
+    mock_executor.check_root.return_value = (True, "uid=0")
+    mock_executor.run_root_command.return_value = (127, "", "python3: command not found")
+    
+    provider = NativeTarProvider(
+        root_executor=mock_executor,
+        storage_root=tmp_path / "storage",
+        data_roots=[tmp_path / "data"],
+    )
+    
+    dest = tmp_path / "storage" / "fail.tar.gz"
+    with pytest.raises(BackupExecutionError) as exc_info:
+        provider._archive_via_root_worker("com.example.fail", tmp_path / "data" / "com.example.fail", dest)
+    assert "Root archiving worker failed" in str(exc_info.value)
+    assert not dest.exists()
+    assert not dest.with_suffix(".tmp").exists()
+
+
+def test_native_provider_root_worker_malformed_json_fails_closed(tmp_path):
+    """ADVERSARIAL TEST 4: Root worker outputting non-JSON data must raise BackupExecutionError."""
+    mock_executor = MagicMock()
+    mock_executor.check_root.return_value = (True, "uid=0")
+    mock_executor.run_root_command.return_value = (0, "Garbage non-json diagnostic output\nAnother line", "")
+    
+    provider = NativeTarProvider(
+        root_executor=mock_executor,
+        storage_root=tmp_path / "storage",
+        data_roots=[tmp_path / "data"],
+    )
+    
+    dest = tmp_path / "storage" / "garbage.tar.gz"
+    with pytest.raises(BackupExecutionError) as exc_info:
+        provider._archive_via_root_worker("com.example.garbage", tmp_path / "data" / "com.example.garbage", dest)
+    assert "Failed to parse root archiving result" in str(exc_info.value)
+
 

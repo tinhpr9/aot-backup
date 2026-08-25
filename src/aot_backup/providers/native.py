@@ -2,6 +2,8 @@
 import hashlib
 import json
 import os
+import shlex
+import sys
 import tarfile
 import time
 from datetime import datetime, timezone
@@ -10,6 +12,7 @@ from typing import Any
 
 from aot_backup.errors import AotBackupError
 from aot_backup.providers.neo import (
+    _PACKAGE_NAME_REGEX,
     BackupExecutionError,
     RootExecutor,
     RootUnavailableError,
@@ -23,6 +26,35 @@ DEFAULT_DATA_ROOTS = [
 ]
 
 DEFAULT_STORAGE_ROOT = Path("/sdcard/aot_backup/archives")
+
+_WORKER_SCRIPT = (
+    "import hashlib, json, os, sys, tarfile\n"
+    "src_dir = sys.argv[1]\n"
+    "dest_path = sys.argv[2]\n"
+    "tmp_dest = sys.argv[3]\n"
+    "sha256 = hashlib.sha256()\n"
+    "file_count = 0\n"
+    "try:\n"
+    "    with tarfile.open(tmp_dest, mode='w:gz', format=tarfile.PAX_FORMAT) as tar:\n"
+    "        for root, dirs, files in os.walk(src_dir, followlinks=False):\n"
+    "            for name in dirs + files:\n"
+    "                full_path = os.path.join(root, name)\n"
+    "                rel_path = os.path.relpath(full_path, os.path.dirname(src_dir))\n"
+    "                tar.add(full_path, arcname=rel_path, recursive=False)\n"
+    "                file_count += 1\n"
+    "    with open(tmp_dest, 'rb') as f:\n"
+    "        while chunk := f.read(65536):\n"
+    "            sha256.update(chunk)\n"
+    "    size_bytes = os.path.getsize(tmp_dest)\n"
+    "    os.replace(tmp_dest, dest_path)\n"
+    "    print(json.dumps({'sha256': sha256.hexdigest(), 'size_bytes': size_bytes, 'file_count': file_count}))\n"
+    "except Exception as e:\n"
+    "    if os.path.exists(tmp_dest):\n"
+    "        try: os.unlink(tmp_dest)\n"
+    "        except OSError: pass\n"
+    "    print(json.dumps({'error': str(e)}), file=sys.stderr)\n"
+    "    sys.exit(1)\n"
+)
 
 
 class NativeTarProvider:
@@ -40,14 +72,17 @@ class NativeTarProvider:
 
     def resolve_package_data_dir(self, package_name: str) -> Path | None:
         """Find the root data directory for a given package across known Android mount roots."""
+        if not _PACKAGE_NAME_REGEX.match(package_name):
+            return None
         for root in self.data_roots:
             candidate = root / package_name
             try:
                 if candidate.exists() and (candidate.is_dir() or candidate.is_symlink()):
                     return candidate
             except PermissionError:
-                # If in-process permission is denied, check via root authority
-                code, out, _ = self.root_executor.run_root_command(f"test -d '{candidate}' && echo 1 || echo 0")
+                # If in-process permission is denied, check via root authority safely quoted
+                quoted_cand = shlex.quote(str(candidate))
+                code, out, _ = self.root_executor.run_root_command(f"test -d {quoted_cand} && echo 1 || echo 0")
                 if code == 0 and out.strip() == "1":
                     return candidate
         return None
@@ -59,32 +94,24 @@ class NativeTarProvider:
         destination_archive: Path,
     ) -> tuple[str, int, int]:
         """Execute PAX archive creation under root authority via RootExecutor."""
+        if not _PACKAGE_NAME_REGEX.match(package_name):
+            raise BackupExecutionError(
+                f"Invalid package name for root worker: {package_name}",
+                details={"package": package_name},
+            )
+
         tmp_archive = destination_archive.with_suffix(".tmp")
         tmp_archive.parent.mkdir(parents=True, exist_ok=True)
 
-        worker_code = (
-            "import os, tarfile, hashlib, json\n"
-            f"src_dir = {repr(str(source_dir))}\n"
-            f"dest_path = {repr(str(destination_archive))}\n"
-            f"tmp_dest = {repr(str(tmp_archive))}\n"
-            "sha256 = hashlib.sha256()\n"
-            "file_count = 0\n"
-            "with tarfile.open(tmp_dest, mode='w:gz', format=tarfile.PAX_FORMAT) as tar:\n"
-            "    for root, dirs, files in os.walk(src_dir, followlinks=False):\n"
-            "        for name in dirs + files:\n"
-            "            full_path = os.path.join(root, name)\n"
-            "            rel_path = os.path.relpath(full_path, os.path.dirname(src_dir))\n"
-            "            tar.add(full_path, arcname=rel_path, recursive=False)\n"
-            "            file_count += 1\n"
-            "with open(tmp_dest, 'rb') as f:\n"
-            "    while chunk := f.read(65536):\n"
-            "        sha256.update(chunk)\n"
-            "size_bytes = os.path.getsize(tmp_dest)\n"
-            "os.replace(tmp_dest, dest_path)\n"
-            "print(json.dumps({'sha256': sha256.hexdigest(), 'size_bytes': size_bytes, 'file_count': file_count}))\n"
+        py_bin = sys.executable or "python3"
+        cmd = (
+            f"{shlex.quote(py_bin)} -c {shlex.quote(_WORKER_SCRIPT)} "
+            f"{shlex.quote(str(source_dir))} "
+            f"{shlex.quote(str(destination_archive))} "
+            f"{shlex.quote(str(tmp_archive))}"
         )
 
-        code, stdout, stderr = self.root_executor.run_root_command(worker_code)
+        code, stdout, stderr = self.root_executor.run_root_command(cmd)
         if code != 0 or not stdout.strip():
             if tmp_archive.exists():
                 try:
@@ -93,12 +120,14 @@ class NativeTarProvider:
                     pass
             raise BackupExecutionError(
                 f"Root archiving worker failed for package '{package_name}': {sanitize_string(stderr)}",
-                details={"package": package_name, "error": sanitize_string(stderr)},
+                details={"package": package_name, "error": sanitize_string(stderr), "exit_code": code},
             )
 
         try:
             last_line = stdout.strip().splitlines()[-1]
             data = json.loads(last_line)
+            if not isinstance(data, dict) or "sha256" not in data or "size_bytes" not in data or "file_count" not in data:
+                raise ValueError(f"Malformed output schema from root worker: {stdout.strip()}")
             return str(data["sha256"]), int(data["size_bytes"]), int(data["file_count"])
         except Exception as parse_err:
             raise BackupExecutionError(
