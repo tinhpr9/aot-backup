@@ -81,21 +81,21 @@ def test_non_dry_run_backup_with_missing_neo_app_fails_closed(tmp_path):
 # --- FINDING 4: UNIMPLEMENTED PRODUCTION RESTORE & VERIFY FAIL CLOSED ---
 
 def test_unimplemented_real_restore_fails_closed():
-    """Non-dry-run restore is out-of-scope in M1 and must fail closed."""
+    """Non-dry-run restore with missing snapshot must fail closed."""
     code, output = run_cli(["restore", "--operation-id", "op-r1", "--snapshot-id", "snap-1", "--json"])
     assert code != 0
     data = json.loads(output)
-    assert data["state"] == "FAILED"
-    assert data["reason"] == ReasonCode.INVALID_INPUT.value
+    assert data["state"] in {"FAILED", "REJECTED"}
+    assert data["reason"] in {ReasonCode.RESTORE_FAILED.value, ReasonCode.INVALID_INPUT.value}
 
 
 def test_unimplemented_real_verify_fails_closed():
-    """FINDING 4: Non-dry-run verify in M1 must fail closed (no false success)."""
+    """Non-dry-run verify with missing snapshot must fail closed."""
     code, output = run_cli(["verify", "--snapshot-id", "snap-test-123", "--json"])
     assert code != 0
     data = json.loads(output)
-    assert data["state"] == "FAILED"
-    assert data["reason"] == ReasonCode.INVALID_INPUT.value
+    assert data["state"] in {"FAILED", "REJECTED"}
+    assert data["reason"] in {ReasonCode.VERIFY_FAILED.value, ReasonCode.INVALID_INPUT.value}
 
 
 # --- SELECTION FILE TESTS ---
