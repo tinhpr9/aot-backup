@@ -38,7 +38,12 @@ class RestoreExecutionError(AotBackupError):
     """Raised when application restore fails."""
 
     def __init__(self, message: str, details: dict[str, Any] | None = None):
-        super().__init__(message, reason=ReasonCode.RESTORE_FAILED, state="FAILED", details=details)
+        super().__init__(
+            message,
+            reason=ReasonCode.RESTORE_FAILED,
+            state="FAILED",
+            details=details,
+        )
 
 
 class SafeRestoreEngine:
@@ -235,7 +240,9 @@ class SafeRestoreEngine:
 
             package_installed_by_this_tx = False
             rollback_captured = False
+            rollback_performed = False
             committed = False
+            staging_prepared = False
 
             try:
                 if not is_pkg_installed and not preexisting_live:
@@ -280,6 +287,7 @@ class SafeRestoreEngine:
                         f"Failed to prepare a clean staging directory for '{pkg}': {sanitize_string(prep_err)}",
                         details={"package": pkg, "error": sanitize_string(prep_err), "stage": "prepare_staging"},
                     )
+                staging_prepared = True
 
                 py_bin = "python3"
                 extract_cmd = (
@@ -305,9 +313,14 @@ class SafeRestoreEngine:
                         details={"package": pkg, "staged_path": str(staged_pkg_data)},
                     )
 
-                self.root_executor.run_root_command(
+                c_stop, _, e_stop = self.root_executor.run_root_command(
                     f"/system/bin/am force-stop {shlex.quote(pkg)}"
                 )
+                if c_stop != 0:
+                    raise RestoreExecutionError(
+                        f"Failed to quiesce package '{pkg}' before data mutation: {sanitize_string(e_stop)}",
+                        details={"package": pkg, "error": sanitize_string(e_stop), "stage": "force_stop"},
+                    )
 
                 live_before_commit = self._root_path_exists(target_live_dir, "pre-commit live data")
 
@@ -419,6 +432,7 @@ class SafeRestoreEngine:
                         f"Staging cleanup failed for '{pkg}': {sanitize_string(e_stage_cleanup)}",
                         details={"package": pkg, "error": sanitize_string(e_stage_cleanup)},
                     )
+                staging_prepared = False
 
             except Exception as e:
                 rollback_failed = False
@@ -440,14 +454,17 @@ class SafeRestoreEngine:
                             rollback_failed = True
                             rollback_errors.append(f"rollback restorecon failed: {sanitize_string(e_rc)}")
                         else:
+                            rollback_performed = True
                             rolled_back_packages.append(pkg)
-                elif not preexisting_live:
+                elif not preexisting_live and (committed or package_installed_by_this_tx):
                     c_rm, _, e_rm = self.root_executor.run_root_command(
                         f"rm -rf {shlex.quote(str(target_live_dir))}"
                     )
                     if c_rm != 0:
                         rollback_failed = True
                         rollback_errors.append(f"live directory cleanup failed: {sanitize_string(e_rm)}")
+                    else:
+                        rollback_performed = True
 
                 if package_installed_by_this_tx:
                     c_un, _, e_un = self.root_executor.run_root_command(
@@ -461,10 +478,12 @@ class SafeRestoreEngine:
                         if post_found:
                             rollback_failed = True
                             rollback_errors.append("package still installed after rollback uninstall")
-                        elif pkg in packages_installed:
-                            packages_installed.remove(pkg)
+                        else:
+                            rollback_performed = True
+                            if pkg in packages_installed:
+                                packages_installed.remove(pkg)
 
-                if not rollback_failed:
+                if staging_prepared or rollback_captured:
                     c_cleanup, _, e_cleanup = self.root_executor.run_root_command(
                         f"rm -rf {shlex.quote(str(staging_dir))} {shlex.quote(str(rollback_dir))}"
                     )
@@ -485,13 +504,14 @@ class SafeRestoreEngine:
                         },
                     ) from e
 
+                rollback_state = "ROLLED_BACK" if rollback_performed else "NOT_REQUIRED"
                 raise RestoreExecutionError(
                     f"Restore transaction failed for package '{pkg}': {sanitize_string(str(e))}",
                     details={
                         "package": pkg,
                         "error": sanitize_string(str(e)),
-                        "rollback_state": "ROLLED_BACK",
-                        "rolled_back": True,
+                        "rollback_state": rollback_state,
+                        "rolled_back": rollback_performed,
                         "committed": committed,
                     },
                 ) from e
