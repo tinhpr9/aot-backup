@@ -314,7 +314,11 @@ def test_restore_force_stop_failure_fails_before_live_data_commit(tmp_path):
     root.run_root_command.side_effect = run
     engine = SafeRestoreEngine(root_executor=root, storage_root=storage, data_roots=[data_root])
 
-    with patch.object(engine.apk_manager, "discover_package_apks", return_value=(False, "absent", {})):
+    with patch.object(engine.verifier, "verify_snapshot", return_value=(
+        True,
+        "ok",
+        {"manifest_path": str(storage / "snap-restore-stop" / "manifest.json")},
+    )), patch.object(engine.apk_manager, "discover_package_apks", return_value=(False, "absent", {})):
         with pytest.raises(RestoreExecutionError) as exc:
             engine.execute_restore("op-restore-stop", "snap-restore-stop")
 
