@@ -47,6 +47,8 @@ def create_parser() -> argparse.ArgumentParser:
     restore_p = subparsers.add_parser("restore", parents=[common_p], help="Perform or dry-run restore")
     restore_p.add_argument("--operation-id", type=str, default="op-default-restore", help="Unique operation ID")
     restore_p.add_argument("--snapshot-id", type=str, help="Snapshot ID to restore")
+    restore_p.add_argument("--packages", nargs="+", help="Specific packages to restore")
+    restore_p.add_argument("--resume", action="store_true", help="Resume and verify a pending self-restore handoff")
     restore_p.add_argument("--dry-run", action="store_true", help="Validate without executing mutations")
 
     # verify
@@ -253,6 +255,38 @@ def run_cli(args: list[str] | None = None) -> tuple[int, str]:
             )
             return 1, to_json(envelope)
 
+        if getattr(parsed, "resume", False):
+            from aot_backup.handoff import TermuxHandoffEngine
+            handoff_engine = TermuxHandoffEngine()
+            manager = OperationManager()
+            try:
+                resume_res = handoff_engine.resume_handoff(op_id)
+                manager.finish_operation(
+                    op_id,
+                    state="SUCCEEDED",
+                    reason=ReasonCode.SUCCESS.value,
+                    details=resume_res,
+                )
+                envelope = build_envelope(
+                    operation="restore",
+                    operation_id=op_id,
+                    state="SUCCEEDED",
+                    reason=ReasonCode.SUCCESS.value,
+                    snapshot_id=resume_res.get("snapshot_id"),
+                    details=resume_res,
+                )
+                return 0, to_json(envelope)
+            except AotBackupError as he:
+                envelope = build_envelope(
+                    operation="restore",
+                    operation_id=op_id,
+                    state=he.state,
+                    reason=he.reason.value,
+                    snapshot_id=None,
+                    details=he.details,
+                )
+                return 1, to_json(envelope)
+
         if not parsed.snapshot_id:
             envelope = build_envelope(
                 operation="restore",
@@ -274,7 +308,7 @@ def run_cli(args: list[str] | None = None) -> tuple[int, str]:
                 details={
                     "dry_run": True,
                     "snapshot_id": parsed.snapshot_id,
-                    "milestone": "M2",
+                    "milestone": "M4",
                 },
             )
             return 0, to_json(envelope)
@@ -299,6 +333,7 @@ def run_cli(args: list[str] | None = None) -> tuple[int, str]:
             restore_result = engine.execute_restore(
                 operation_id=op_id,
                 snapshot_id=parsed.snapshot_id,
+                packages=parsed.packages,
             )
             manager.finish_operation(
                 op_id,

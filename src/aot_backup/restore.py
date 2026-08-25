@@ -115,13 +115,26 @@ class SafeRestoreEngine:
                 details={"root_check": root_msg},
             )
 
-        # 3. Termux Self-Restore Check
+        # 3. Termux Self-Restore Check & Handoff Preparation
         if "com.termux" in target_packages:
-            # Self-restore during in-process execution is blocked to prevent active inode unmapping
-            raise RestoreExecutionError(
-                "In-process self-restore of com.termux is blocked during active execution to prevent runtime corruption",
-                details={"package": "com.termux", "reason": "in_process_self_restore_blocked"},
-            )
+            if len(target_packages) == 1:
+                from aot_backup.handoff import TermuxHandoffEngine
+                handoff_engine = TermuxHandoffEngine(
+                    root_executor=self.root_executor,
+                    storage_root=self.storage_root,
+                    data_root=self.data_roots[0],
+                )
+                return handoff_engine.prepare_handoff(
+                    operation_id=operation_id,
+                    snapshot_id=snapshot_id,
+                    target_live_dir=self.resolve_target_data_dir("com.termux"),
+                    dry_run=dry_run,
+                )
+            else:
+                raise RestoreExecutionError(
+                    "In-process self-restore of com.termux in a multi-package batch is blocked; restore com.termux individually to prepare root handoff",
+                    details={"package": "com.termux", "reason": "in_process_self_restore_blocked"},
+                )
 
         restored_packages: list[str] = []
         rolled_back_packages: list[str] = []

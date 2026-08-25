@@ -274,24 +274,39 @@ def test_restore_fails_closed_when_pre_verify_fails(tmp_path):
 
 
 def test_restore_blocks_termux_self_restore_during_active_execution(tmp_path):
-    """RESTORE TEST 2: In-process self-restore of com.termux must be blocked to prevent runtime corruption."""
+    """RESTORE TEST 2: In-process self-restore of com.termux in a multi-package batch must be blocked."""
     storage_root = tmp_path / "storage"
-    snap_id, snap_dir = _create_valid_snapshot(storage_root, "op-termux-self", "com.termux")
-    
+    snap_dir = storage_root / "snap-multi-termux"
+    snap_dir.mkdir(parents=True)
+
+    manifest_data = {
+        "schema_version": 1,
+        "snapshot_id": "snap-multi-termux",
+        "operation_id": "op-multi-termux",
+        "provider": "aot_native",
+        "packages": ["com.termux", "com.example.other"],
+        "archives": {
+            "com.termux": {"file": "termux.tar.gz", "sha256": "123", "size_bytes": 1, "file_count": 1},
+            "com.example.other": {"file": "other.tar.gz", "sha256": "456", "size_bytes": 1, "file_count": 1},
+        },
+    }
+    (snap_dir / "manifest.json").write_text(json.dumps(manifest_data), encoding="utf-8")
+
     engine = SafeRestoreEngine(
         root_executor=MagicMock(check_root=MagicMock(return_value=(True, "uid=0"))),
         storage_root=storage_root,
         data_roots=[tmp_path / "data"],
     )
-    
-    with pytest.raises(RestoreExecutionError) as exc_info:
-        engine.execute_restore(
-            operation_id="op-restore-termux",
-            snapshot_id=snap_id,
-            packages=["com.termux"],
-        )
-    assert "termux" in str(exc_info.value).lower()
-    assert "self-restore" in str(exc_info.value).lower() or "blocked" in str(exc_info.value).lower()
+
+    with patch("aot_backup.verify.SnapshotVerifier.verify_snapshot", return_value=(True, "OK", {"manifest_path": str(snap_dir / "manifest.json")})):
+        with pytest.raises(RestoreExecutionError) as exc_info:
+            engine.execute_restore(
+                operation_id="op-restore-termux-batch",
+                snapshot_id="snap-multi-termux",
+                packages=["com.termux", "com.example.other"],
+            )
+        assert "termux" in str(exc_info.value).lower()
+        assert "multi-package batch is blocked" in str(exc_info.value).lower()
 
 
 def test_restore_extracts_to_staging_and_commits_atomically(tmp_path):
