@@ -1,7 +1,6 @@
 """Tests verifying single source of truth for versioning."""
 import json
 from pathlib import Path
-import pytest
 from aot_backup.version import get_version, get_schema_version, get_version_info
 
 REPO_ROOT = Path(__file__).resolve().parent.parent

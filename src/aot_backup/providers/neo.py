@@ -6,7 +6,7 @@ import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Optional, Tuple
 
 from aot_backup.errors import AotBackupError, ReasonCode
 from aot_backup.sanitizer import sanitize_string

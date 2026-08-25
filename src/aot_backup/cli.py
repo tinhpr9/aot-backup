@@ -3,24 +3,21 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Any
 
 from aot_backup.concurrency import OperationManager, validate_operation_id
 from aot_backup.contract import build_envelope, to_json
 from aot_backup.errors import (
     AotBackupError,
-    InvalidInputError,
     InvalidProfileError,
     ReasonCode,
 )
 from aot_backup.profile import canonicalize_profile
+from aot_backup.providers.native import NativeTarProvider
 from aot_backup.providers.neo import (
-    BackupExecutionError,
     NeoBackupProvider,
-    ProviderUnavailableError,
-    RootUnavailableError,
 )
-from aot_backup.version import get_version, get_version_info
+from aot_backup.version import get_version_info
 
 
 def create_parser() -> argparse.ArgumentParser:
@@ -43,6 +40,7 @@ def create_parser() -> argparse.ArgumentParser:
     backup_p = subparsers.add_parser("backup", parents=[common_p], help="Perform or dry-run backup")
     backup_p.add_argument("--operation-id", type=str, default="op-default-backup", help="Unique operation ID")
     backup_p.add_argument("--profile", type=str, help="Path to package profile JSON")
+    backup_p.add_argument("--provider", type=str, choices=["neo", "native"], default="neo", help="Backup provider backend")
     backup_p.add_argument("--dry-run", action="store_true", help="Validate without executing mutations")
 
     # restore
@@ -63,7 +61,7 @@ def create_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def run_cli(args: Optional[List[str]] = None) -> Tuple[int, str]:
+def run_cli(args: list[str] | None = None) -> tuple[int, str]:
     """Execute CLI and return exit code and formatted JSON envelope string."""
     parser = create_parser()
     try:
@@ -175,7 +173,13 @@ def run_cli(args: Optional[List[str]] = None) -> Tuple[int, str]:
             )
             return 1, to_json(envelope)
 
-        provider = NeoBackupProvider()
+        provider_choice = getattr(parsed, "provider", "neo") or "neo"
+        provider: Any
+        if provider_choice == "native":
+            provider = NativeTarProvider()
+        else:
+            provider = NeoBackupProvider()
+
         try:
             backup_result = provider.execute_backup(
                 operation_id=op_id,

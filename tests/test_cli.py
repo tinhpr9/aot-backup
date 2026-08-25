@@ -1,6 +1,5 @@
 """Tests for CLI entrypoint, argument parsing, and top-level commands."""
 import json
-import pytest
 from aot_backup.cli import run_cli
 
 def test_cli_version_command_success():

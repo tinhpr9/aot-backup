@@ -1,6 +1,5 @@
 """Single Source of Truth (SSOT) for version and schema information."""
 import json
-import os
 from pathlib import Path
 from typing import Any, Dict
 

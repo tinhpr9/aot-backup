@@ -1,5 +1,4 @@
 """Tests for secret scrubbing and diagnostic detail sanitization."""
-import pytest
 from aot_backup.sanitizer import sanitize_diagnostic_dict, sanitize_string
 
 def test_sanitize_string_masks_sensitive_patterns():

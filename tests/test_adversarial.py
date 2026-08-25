@@ -1,14 +1,11 @@
 """Adversarial security and contract enforcement tests."""
 import json
 import pytest
-import shutil
-from pathlib import Path
 from aot_backup.profile import validate_package_name, validate_profile_dict, SAFE_MAX_PACKAGES
 from aot_backup.contract import validate_envelope_dict
 from aot_backup.sanitizer import sanitize_diagnostic_dict
 from aot_backup.state_machine import can_transition, OperationState
-from aot_backup.concurrency import OperationManager, validate_operation_id
-from aot_backup.cli import run_cli
+from aot_backup.concurrency import validate_operation_id
 from aot_backup.errors import InvalidProfileError, ContractValidationError
 
 def test_adversarial_contract_tests_independent_of_neo_and_rclone():
