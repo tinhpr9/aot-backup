@@ -42,9 +42,69 @@ class NativeTarProvider:
         """Find the root data directory for a given package across known Android mount roots."""
         for root in self.data_roots:
             candidate = root / package_name
-            if candidate.exists() and (candidate.is_dir() or candidate.is_symlink()):
-                return candidate
+            try:
+                if candidate.exists() and (candidate.is_dir() or candidate.is_symlink()):
+                    return candidate
+            except PermissionError:
+                # If in-process permission is denied, check via root authority
+                code, out, _ = self.root_executor.run_root_command(f"test -d '{candidate}' && echo 1 || echo 0")
+                if code == 0 and out.strip() == "1":
+                    return candidate
         return None
+
+    def _archive_via_root_worker(
+        self,
+        package_name: str,
+        source_dir: Path,
+        destination_archive: Path,
+    ) -> tuple[str, int, int]:
+        """Execute PAX archive creation under root authority via RootExecutor."""
+        tmp_archive = destination_archive.with_suffix(".tmp")
+        tmp_archive.parent.mkdir(parents=True, exist_ok=True)
+
+        worker_code = (
+            "import os, tarfile, hashlib, json\n"
+            f"src_dir = {repr(str(source_dir))}\n"
+            f"dest_path = {repr(str(destination_archive))}\n"
+            f"tmp_dest = {repr(str(tmp_archive))}\n"
+            "sha256 = hashlib.sha256()\n"
+            "file_count = 0\n"
+            "with tarfile.open(tmp_dest, mode='w:gz', format=tarfile.PAX_FORMAT) as tar:\n"
+            "    for root, dirs, files in os.walk(src_dir, followlinks=False):\n"
+            "        for name in dirs + files:\n"
+            "            full_path = os.path.join(root, name)\n"
+            "            rel_path = os.path.relpath(full_path, os.path.dirname(src_dir))\n"
+            "            tar.add(full_path, arcname=rel_path, recursive=False)\n"
+            "            file_count += 1\n"
+            "with open(tmp_dest, 'rb') as f:\n"
+            "    while chunk := f.read(65536):\n"
+            "        sha256.update(chunk)\n"
+            "size_bytes = os.path.getsize(tmp_dest)\n"
+            "os.replace(tmp_dest, dest_path)\n"
+            "print(json.dumps({'sha256': sha256.hexdigest(), 'size_bytes': size_bytes, 'file_count': file_count}))\n"
+        )
+
+        code, stdout, stderr = self.root_executor.run_root_command(worker_code)
+        if code != 0 or not stdout.strip():
+            if tmp_archive.exists():
+                try:
+                    tmp_archive.unlink()
+                except OSError:
+                    pass
+            raise BackupExecutionError(
+                f"Root archiving worker failed for package '{package_name}': {sanitize_string(stderr)}",
+                details={"package": package_name, "error": sanitize_string(stderr)},
+            )
+
+        try:
+            last_line = stdout.strip().splitlines()[-1]
+            data = json.loads(last_line)
+            return str(data["sha256"]), int(data["size_bytes"]), int(data["file_count"])
+        except Exception as parse_err:
+            raise BackupExecutionError(
+                f"Failed to parse root archiving result for '{package_name}': {sanitize_string(str(parse_err))}",
+                details={"package": package_name, "stdout": sanitize_string(stdout)},
+            ) from parse_err
 
     def archive_package_pax(
         self,
@@ -70,6 +130,8 @@ class NativeTarProvider:
                             tar.add(full_path, arcname=rel_path, recursive=False)
                             file_count += 1
                         except Exception as add_err:
+                            if isinstance(add_err, PermissionError):
+                                return self._archive_via_root_worker(package_name, source_dir, destination_archive)
                             # Log and propagate error
                             raise BackupExecutionError(
                                 f"Failed to archive path '{full_path}' in package '{package_name}': {sanitize_string(str(add_err))}",
@@ -88,6 +150,8 @@ class NativeTarProvider:
             tmp_archive.replace(destination_archive)
             return digest, size_bytes, file_count
 
+        except PermissionError:
+            return self._archive_via_root_worker(package_name, source_dir, destination_archive)
         except Exception as e:
             if tmp_archive.exists():
                 try:

@@ -224,3 +224,49 @@ def test_cli_backup_with_native_provider_produces_explicit_envelope_metadata(tmp
         assert data["details"]["archive_backend"] == "pax_tar"
         assert data["details"]["app_count"] == 29
         assert data["details"]["packages_proven"] == 29
+
+
+def test_native_provider_executes_rooted_worker_for_cross_app_backup(tmp_path):
+    """RED TEST 7: Cross-app rooted backup boundary: unprivileged in-process read delegates to RootExecutor."""
+    src_data = tmp_path / "data" / "com.other.app"
+    src_data.mkdir(parents=True)
+    (src_data / "secret.db").write_text("protected payload", encoding="utf-8")
+    
+    backup_storage = tmp_path / "backup_storage"
+    backup_storage.mkdir(parents=True)
+    
+    # Mock RootExecutor that records command invocation
+    mock_executor = MagicMock()
+    mock_executor.check_root.return_value = (True, "uid=0")
+    
+    # Simulate RootExecutor executing the root archiving worker
+    def fake_run_root(cmd, timeout=30.0):
+        assert "com.other.app" in cmd
+        # Execute the python worker command directly to simulate root worker success
+        import subprocess
+        res = subprocess.run(["python3", "-c", cmd], capture_output=True, text=True)
+        return res.returncode, res.stdout, res.stderr
+        
+    mock_executor.run_root_command.side_effect = fake_run_root
+    
+    provider = NativeTarProvider(
+        root_executor=mock_executor,
+        storage_root=backup_storage,
+        data_roots=[tmp_path / "data"],
+    )
+    
+    profile_file = tmp_path / "profile.json"
+    profile_file.write_text(json.dumps({"profile_version": 1, "packages": ["com.other.app"]}), encoding="utf-8")
+    
+    # Force in-process os.walk to raise PermissionError to simulate Android sandbox boundary
+    with patch("os.walk", side_effect=PermissionError("Permission denied: /data/data/com.other.app")):
+        res = provider.execute_backup(
+            operation_id="op-cross-app-01",
+            packages=["com.other.app"],
+            profile_path=profile_file,
+        )
+        assert res["provider"] == "aot_native"
+        assert res["archive_backend"] == "pax_tar"
+        assert res["packages_proven"] == 1
+        assert mock_executor.run_root_command.called
+
