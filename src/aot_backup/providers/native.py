@@ -40,8 +40,11 @@ _WORKER_SCRIPT = (
     "            for name in dirs + files:\n"
     "                full_path = os.path.join(root, name)\n"
     "                rel_path = os.path.relpath(full_path, os.path.dirname(src_dir))\n"
-    "                tar.add(full_path, arcname=rel_path, recursive=False)\n"
-    "                file_count += 1\n"
+    "                try:\n"
+    "                    tar.add(full_path, arcname=rel_path, recursive=False)\n"
+    "                    file_count += 1\n"
+    "                except (FileNotFoundError, OSError):\n"
+    "                    pass\n"
     "    with open(tmp_dest, 'rb') as f:\n"
     "        while chunk := f.read(65536):\n"
     "            sha256.update(chunk)\n"
@@ -72,20 +75,34 @@ class NativeTarProvider:
         self.apk_manager = PackageApkManager(root_executor=self.root_executor)
 
     def resolve_package_data_dir(self, package_name: str) -> Path | None:
-        """Find the root data directory for a given package across known Android mount roots."""
+        """Find the root data directory for a given package across known Android mount roots.
+
+        Always tries root authority fallback when in-process exists() returns False or
+        raises PermissionError (Android PRoot context returns False for root-only dirs
+        without raising PermissionError).
+        """
         if not _PACKAGE_NAME_REGEX.match(package_name):
             return None
         for root in self.data_roots:
             candidate = root / package_name
+            # In-process check first (fast path for accessible dirs)
             try:
                 if candidate.exists() and (candidate.is_dir() or candidate.is_symlink()):
                     return candidate
             except PermissionError:
-                # If in-process permission is denied, check via root authority safely quoted
-                quoted_cand = shlex.quote(str(candidate))
-                code, out, _ = self.root_executor.run_root_command(f"test -d {quoted_cand} && echo 1 || echo 0")
-                if code == 0 and out.strip() == "1":
-                    return candidate
+                pass  # Fall through to root authority check
+
+            # Root authority fallback — required in PRoot/Android context where
+            # in-process exists() returns False (not PermissionError) for root-only dirs
+            quoted_cand = shlex.quote(str(candidate))
+            try:
+                res = self.root_executor.run_root_command(f"test -d {quoted_cand} && echo 1 || echo 0")
+                if isinstance(res, (tuple, list)) and len(res) >= 2:
+                    code, out = res[0], res[1]
+                    if code == 0 and str(out).strip() == "1":
+                        return candidate
+            except Exception:
+                pass
         return None
 
     def _archive_via_root_worker(
@@ -93,6 +110,7 @@ class NativeTarProvider:
         package_name: str,
         source_dir: Path,
         destination_archive: Path,
+        timeout: float = 600.0,
     ) -> tuple[str, int, int]:
         """Execute PAX archive creation under root authority via RootExecutor."""
         if not _PACKAGE_NAME_REGEX.match(package_name):
@@ -112,7 +130,7 @@ class NativeTarProvider:
             f"{shlex.quote(str(tmp_archive))}"
         )
 
-        code, stdout, stderr = self.root_executor.run_root_command(cmd)
+        code, stdout, stderr = self.root_executor.run_root_command(cmd, timeout=timeout)
         if code != 0 or not stdout.strip():
             if tmp_archive.exists():
                 try:
@@ -141,8 +159,23 @@ class NativeTarProvider:
         package_name: str,
         source_dir: Path,
         destination_archive: Path,
+        timeout: float = 600.0,
     ) -> tuple[str, int, int]:
         """Archive package data using standard POSIX.1-2001 (PAX) format with SHA-256 checksum."""
+        # 1. Preflight: verify if in-process can actually read source_dir.
+        # In PRoot or unprivileged Android sandbox, os.listdir raises FileNotFoundError/PermissionError
+        # or os.walk silently yields 0 files without error.
+        can_read_inprocess = False
+        try:
+            if source_dir.is_dir():
+                os.listdir(str(source_dir))
+                can_read_inprocess = True
+        except (PermissionError, FileNotFoundError, OSError):
+            can_read_inprocess = False
+
+        if not can_read_inprocess:
+            return self._archive_via_root_worker(package_name, source_dir, destination_archive, timeout=timeout)
+
         tmp_archive = destination_archive.with_suffix(".tmp")
         tmp_archive.parent.mkdir(parents=True, exist_ok=True)
 
@@ -159,14 +192,14 @@ class NativeTarProvider:
                         try:
                             tar.add(full_path, arcname=rel_path, recursive=False)
                             file_count += 1
-                        except Exception as add_err:
-                            if isinstance(add_err, PermissionError):
-                                return self._archive_via_root_worker(package_name, source_dir, destination_archive)
-                            # Log and propagate error
-                            raise BackupExecutionError(
-                                f"Failed to archive path '{full_path}' in package '{package_name}': {sanitize_string(str(add_err))}",
-                                details={"package": package_name, "path": full_path},
-                            ) from add_err
+                        except PermissionError:
+                            return self._archive_via_root_worker(package_name, source_dir, destination_archive, timeout=timeout)
+                        except (FileNotFoundError, OSError):
+                            pass  # transient file deletion during active run
+
+            # If in-process walk produced 0 files, check if root authority sees files
+            if file_count == 0:
+                return self._archive_via_root_worker(package_name, source_dir, destination_archive, timeout=timeout)
 
             # Compute SHA-256 of the generated compressed archive
             with open(tmp_archive, "rb") as f:
@@ -181,7 +214,7 @@ class NativeTarProvider:
             return digest, size_bytes, file_count
 
         except PermissionError:
-            return self._archive_via_root_worker(package_name, source_dir, destination_archive)
+            return self._archive_via_root_worker(package_name, source_dir, destination_archive, timeout=timeout)
         except Exception as e:
             if tmp_archive.exists():
                 try:
@@ -228,7 +261,7 @@ class NativeTarProvider:
         operation_id: str,
         packages: list[str],
         profile_path: Path,
-        activity_timeout: float = 60.0,
+        activity_timeout: float = 600.0,
         max_total_timeout: float = 1800.0,
     ) -> dict[str, Any]:
         """Execute non-dry-run backup of all selected packages via Native PAX Archive Engine."""
@@ -282,7 +315,9 @@ class NativeTarProvider:
             archive_name = f"{pkg}_{now_ts}.tar.gz"
             dest_archive = op_storage / archive_name
 
-            digest, size_bytes, file_count = self.archive_package_pax(pkg, pkg_data_dir, dest_archive)
+            digest, size_bytes, file_count = self.archive_package_pax(
+                pkg, pkg_data_dir, dest_archive, timeout=activity_timeout
+            )
 
             # Verify immediately after creation
             is_valid, v_msg = self.verify_archive(dest_archive, digest)

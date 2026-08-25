@@ -25,7 +25,7 @@ _RESTORE_WORKER_SCRIPT = (
     "        for member in tar.getmembers():\n"
     "            if member.name.startswith('/') or '..' in member.name.split('/'):\n"
     "                raise ValueError(f'Dangerous path in member: {member.name}')\n"
-    "            tar.extract(member, path=staging_dir, filter='data' if hasattr(tarfile, 'data_filter') else None)\n"
+    "            tar.extract(member, path=staging_dir, filter='tar' if hasattr(tarfile, 'tar_filter') else ('data' if hasattr(tarfile, 'data_filter') else None))\n"
     "    print('OK')\n"
     "except Exception as e:\n"
     "    print(f'ERROR: {e}', file=sys.stderr)\n"
@@ -69,6 +69,7 @@ class SafeRestoreEngine:
         snapshot_id: str,
         packages: list[str] | None = None,
         dry_run: bool = False,
+        timeout: float = 600.0,
     ) -> dict[str, Any]:
         """Execute transactional, fail-safe restore from a verified snapshot."""
         # 1. Pre-Restore Verification Gate
@@ -192,7 +193,7 @@ class SafeRestoreEngine:
             )
 
             # Extract archive into staging directory under root authority
-            code, stdout, stderr = self.root_executor.run_root_command(extract_cmd)
+            code, stdout, stderr = self.root_executor.run_root_command(extract_cmd, timeout=timeout)
             if code != 0 or "OK" not in stdout:
                 self.root_executor.run_root_command(f"rm -rf {shlex.quote(str(staging_dir))}")
                 raise RestoreExecutionError(
@@ -240,6 +241,27 @@ class SafeRestoreEngine:
                         f"Failed to commit staged data for '{pkg}': {sanitize_string(err)}",
                         details={"package": pkg, "error": sanitize_string(err)},
                     )
+
+                # Fix Ownership & Permissions using dynamically resolved package UID
+                uid_cmd = f"/system/bin/dumpsys package {shlex.quote(pkg)}"
+                c_uid, o_uid, _ = self.root_executor.run_root_command(uid_cmd)
+                pkg_uid = None
+                if c_uid == 0:
+                    import re
+                    m_uid = re.search(r"\buserId=(\d+)", o_uid)
+                    if m_uid:
+                        pkg_uid = int(m_uid.group(1))
+
+                if pkg_uid is not None and pkg_uid >= 10000:
+                    chown_cmd = f"/system/bin/chown -R {pkg_uid}:{pkg_uid} {shlex.quote(str(target_live_dir))}"
+                    code, _, err = self.root_executor.run_root_command(chown_cmd)
+                    if code != 0:
+                        raise RestoreExecutionError(
+                            f"Ownership restoration failed for '{pkg}' (uid={pkg_uid}): {sanitize_string(err)}",
+                            details={"package": pkg, "error": sanitize_string(err), "uid": pkg_uid},
+                        )
+                    # Enforce secure directory permissions
+                    self.root_executor.run_root_command(f"/system/bin/chmod 700 {shlex.quote(str(target_live_dir))}")
 
                 # Fix SELinux Context (restorecon)
                 selinux_cmd = (
