@@ -10,8 +10,8 @@ import pytest
 
 from aot_backup.cli import run_cli
 from aot_backup.errors import ReasonCode
-from aot_backup.providers.neo import BackupExecutionError
 from aot_backup.providers.neo import (
+    BackupExecutionError,
     NeoBackupProvider,
     NeoDiscovery,
     NeoSelection,
@@ -346,3 +346,167 @@ def test_full_29_fresh_packages_succeeds(tmp_path):
     assert result["app_count"] == 29
     assert result["packages_proven"] == 29
     assert result["packages_missing"] == 0
+
+
+# --- CAUSAL REGRESSION TESTS: REAL-DEVICE FAILURES ---
+
+def test_root_executor_ignores_dummy_termux_su_and_picks_working_binary():
+    """RED TEST 1: RootExecutor must not select non-functional su stubs like Termux dummy su."""
+    def fake_which(cmd):
+        if cmd == "/data/data/com.termux/files/usr/bin/su":
+            return "/data/data/com.termux/files/usr/bin/su"
+        if cmd == "su":
+            return "/usr/bin/su"
+        return None
+
+    def fake_run(cmd, *args, **kwargs):
+        binary = cmd[0]
+        if binary == "/data/data/com.termux/files/usr/bin/su":
+            return MagicMock(returncode=1, stdout="No su program found on this device.", stderr="")
+        if binary in ("/usr/bin/su", "su"):
+            return MagicMock(returncode=0, stdout="uid=0(root) gid=0(root)", stderr="")
+        return MagicMock(returncode=127, stdout="", stderr="not found")
+
+    RootExecutor._cached_su_bin = None
+    with patch("shutil.which", side_effect=fake_which), \
+         patch("subprocess.run", side_effect=fake_run):
+        su_bin = RootExecutor.find_su_binary()
+        assert su_bin is not None
+        assert su_bin != "/data/data/com.termux/files/usr/bin/su"
+        assert "su" in su_bin
+    RootExecutor._cached_su_bin = None
+
+
+def test_neo_discovery_resolves_canonical_command_receiver_when_dumpsys_omits_intentless_receivers():
+    """RED TEST 2: When dumpsys only contains MmsReceiver in resolver table, NeoDiscovery resolves CommandReceiver."""
+    executor = MagicMock()
+    executor.check_root.return_value = (True, "uid=0")
+    executor.run_root_command.side_effect = [
+        # 1. pm list packages
+        (0, "package:com.machiav3lli.backup\n", ""),
+        # 2. dumpsys package com.machiav3lli.backup (Android 10+ real dump format)
+        (0, """
+        Packages:
+          Package [com.machiav3lli.backup] (12345):
+            versionCode=8331 minSdk=26 targetSdk=34
+            versionName=8.3.18
+        Receiver Resolver Table:
+          Non-Data Actions:
+            f7a4498 com.machiav3lli.backup/.manager.services.MmsReceiver filter 3519802
+              Action: "android.provider.Telephony.WAP_PUSH_DELIVER"
+        """, "")
+    ]
+
+    info = NeoDiscovery.discover(root_executor=executor, storage_root=Path("/sdcard/NeoBackup"))
+    assert info is not None
+    assert info.package_name == "com.machiav3lli.backup"
+    assert info.version_name == "8.3.18"
+    assert info.receiver_component == "com.machiav3lli.backup/com.machiav3lli.backup.manager.services.CommandReceiver"
+
+
+def test_broadcast_command_includes_user_zero_flag(tmp_path):
+    """RED TEST 3: Broadcast trigger must include '--user 0' to avoid SecurityException on Android 10+."""
+    backup_root = tmp_path / "NeoBackup"
+    backup_root.mkdir(parents=True)
+
+    executor = MagicMock()
+    executor.check_root.return_value = (True, "uid=0")
+    executor.run_root_command.return_value = (0, "Broadcast completed: result=0", "")
+
+    discovery = MagicMock()
+    discovery.discover.return_value = MagicMock(
+        package_name="com.machiav3lli.backup",
+        version_name="8.3.18",
+        receiver_component="com.machiav3lli.backup/com.machiav3lli.backup.manager.services.CommandReceiver",
+        backup_root=backup_root
+    )
+
+    observer = MagicMock()
+    observer.capture_pre_baseline.return_value = {}
+    # Simulate immediate fresh evidence so observer completes
+    observer.check_fresh_evidence.return_value = True
+
+    provider = NeoBackupProvider(
+        root_executor=executor,
+        discovery=discovery,
+        selection_mgr=NeoSelection(selection_dir=tmp_path / "!-SELECTIONS"),
+        observer=observer,
+    )
+
+    profile_file = tmp_path / "profile.json"
+    profile_file.write_text("{}", encoding="utf-8")
+
+    provider.execute_backup(
+        operation_id="op-user-zero-test",
+        packages=["com.example.app01"],
+        profile_path=profile_file,
+        timeout_seconds=2,
+        poll_interval=0.1
+    )
+
+    # Verify run_root_command was called with '--user 0' in the trigger command
+    executed_cmds = [call.args[0] for call in executor.run_root_command.call_args_list]
+    trigger_cmds = [cmd for cmd in executed_cmds if "am broadcast" in cmd]
+    assert len(trigger_cmds) == 1
+    assert "--user 0" in trigger_cmds[0]
+    assert "-a schedule" in trigger_cmds[0]
+    assert "-e name 'aot_m1_selection'" in trigger_cmds[0]
+
+
+def test_termux_proot_symlink_failure_fails_closed_with_missing_proof(tmp_path):
+    """RED TEST 4: When Neo Backup fails on Termux (due to PRoot .l2s >100 byte symlinks), fail closed."""
+    backup_root = tmp_path / "NeoBackup"
+    backup_root.mkdir(parents=True)
+
+    packages = ["com.termux"] + [f"com.example.app{i:02d}" for i in range(2, 30)]
+
+    executor = MagicMock()
+    executor.check_root.return_value = (True, "uid=0")
+    executor.run_root_command.return_value = (0, "Broadcast completed: result=0", "")
+
+    discovery = MagicMock()
+    discovery.discover.return_value = MagicMock(
+        package_name="com.machiav3lli.backup",
+        version_name="8.3.18",
+        receiver_component="com.machiav3lli.backup/com.machiav3lli.backup.manager.services.CommandReceiver",
+        backup_root=backup_root
+    )
+
+    def simulate_partial_backup(*args, **kwargs):
+        # Fresh files created for 28 apps only (com.termux fails in Neo Backup due to PRoot symlinks)
+        now = time.time() + 1
+        for pkg in packages[1:]:
+            pkg_dir = backup_root / pkg
+            pkg_dir.mkdir(parents=True, exist_ok=True)
+            prop = pkg_dir / f"backup_{int(now)}.properties"
+            prop.write_text("ok", encoding="utf-8")
+            os.utime(str(prop), (now, now))
+        return (0, "Broadcast completed", "")
+
+    executor.run_root_command.side_effect = simulate_partial_backup
+
+    provider = NeoBackupProvider(
+        root_executor=executor,
+        discovery=discovery,
+        selection_mgr=NeoSelection(selection_dir=tmp_path / "!-SELECTIONS"),
+    )
+
+    profile_file = tmp_path / "profile.json"
+    profile_file.write_text("{}", encoding="utf-8")
+
+    with pytest.raises(BackupExecutionError) as exc_info:
+        provider.execute_backup(
+            operation_id="op-termux-proot-failure",
+            packages=packages,
+            profile_path=profile_file,
+            timeout_seconds=1,
+            poll_interval=0.1
+        )
+
+    err = exc_info.value
+    assert "1 of 29 packages unproven" in str(err)
+    assert err.details.get("packages_missing") == ["com.termux"] or err.details.get("missing_packages") == ["com.termux"]
+    assert err.details["proven_count"] == 28
+    assert err.details["total_expected"] == 29
+
+

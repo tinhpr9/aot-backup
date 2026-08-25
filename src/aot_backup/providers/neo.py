@@ -1,7 +1,5 @@
 """Neo Backup provider implementation for local rooted Android backups."""
 import hashlib
-import json
-import os
 import re
 import shutil
 import subprocess
@@ -11,7 +9,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from aot_backup.errors import AotBackupError, ReasonCode
-from aot_backup.sanitizer import sanitize_diagnostic_dict, sanitize_string
+from aot_backup.sanitizer import sanitize_string
 
 _SELECTION_NAME_REGEX = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 _PACKAGE_NAME_REGEX = re.compile(r"^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$")
@@ -19,25 +17,33 @@ _COMPONENT_NAME_REGEX = re.compile(r"^[a-zA-Z0-9_.]+\/[a-zA-Z0-9_.]+$")
 
 
 class RootUnavailableError(AotBackupError):
-    def __init__(self, message: str = "Root access is unavailable on this device", details: Optional[Dict[str, Any]] = None):
+    def __init__(self, message: str = "Root access is unavailable on this device", details: dict[str, Any] | None = None):
         super().__init__(message, reason=ReasonCode.ROOT_UNAVAILABLE, state="FAILED", details=details)
 
 
 class ProviderUnavailableError(AotBackupError):
-    def __init__(self, message: str = "Neo Backup is not available on this device", details: Optional[Dict[str, Any]] = None):
+    def __init__(self, message: str = "Neo Backup is not available on this device", details: dict[str, Any] | None = None):
         super().__init__(message, reason=ReasonCode.PROVIDER_UNAVAILABLE, state="FAILED", details=details)
 
 
+_DUMMY_SU_PATHS = {"/data/data/com.termux/files/usr/bin/su"}
+
+
 class BackupExecutionError(AotBackupError):
-    def __init__(self, message: str = "Neo Backup execution failed", details: Optional[Dict[str, Any]] = None):
+    def __init__(self, message: str = "Neo Backup execution failed", details: dict[str, Any] | None = None):
         super().__init__(message, reason=ReasonCode.BACKUP_FAILED, state="FAILED", details=details)
 
 
 class RootExecutor:
     """Safely checks and executes root commands on Android with strict bounds."""
     
-    @staticmethod
-    def find_su_binary() -> Optional[str]:
+    _cached_su_bin: Optional[str] = None
+
+    @classmethod
+    def find_su_binary(cls) -> Optional[str]:
+        if cls._cached_su_bin and shutil.which(cls._cached_su_bin) and cls._cached_su_bin not in _DUMMY_SU_PATHS:
+            return cls._cached_su_bin
+
         candidates = [
             "/system/bin/su",
             "/system/xbin/su",
@@ -45,26 +51,31 @@ class RootExecutor:
             "/data/adb/ksu/bin/su",
             "/data/adb/ap/bin/su",
             "/data/adb/magisk/su",
-            "/data/data/com.termux/files/usr/bin/su",
-            "su"
+            "su",
+            "/usr/bin/su",
         ]
         for c in candidates:
-            if shutil.which(c):
-                return c
+            if c in _DUMMY_SU_PATHS:
+                continue
+            p = shutil.which(c)
+            if p and p not in _DUMMY_SU_PATHS:
+                cls._cached_su_bin = p
+                return p
         return None
 
     @classmethod
-    def check_root(cls, timeout: float = 3.0) -> Tuple[bool, str]:
+    def check_root(cls, timeout: float = 5.0) -> Tuple[bool, str]:
         """Verify real root execution (uid=0) with timeout."""
         su_bin = cls.find_su_binary()
         if not su_bin:
-            return False, "No su binary found in system paths"
+            return False, "No usable su binary found in system paths"
 
         try:
             cmd = [su_bin, "-c", "id"]
             res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout)
             if res.returncode == 0 and "uid=0" in res.stdout:
                 return True, res.stdout.strip()
+            cls._cached_su_bin = None
             return False, f"su exited with code {res.returncode}: {res.stderr.strip()}"
         except subprocess.TimeoutExpired:
             return False, f"Root check timed out after {timeout}s"
@@ -72,7 +83,7 @@ class RootExecutor:
             return False, f"Root check failed: {sanitize_string(str(e))}"
 
     @classmethod
-    def run_root_command(cls, command_str: str, timeout: float = 30.0) -> Tuple[int, str, str]:
+    def run_root_command(cls, command_str: str, timeout: float = 30.0) -> tuple[int, str, str]:
         """Execute a controlled command string via root su."""
         su_bin = cls.find_su_binary()
         if not su_bin:
@@ -92,7 +103,7 @@ class RootExecutor:
 class NeoAppInfo:
     package_name: str
     version_name: str
-    version_code: Optional[int]
+    version_code: int | None
     receiver_component: str
     backup_root: Path
 
@@ -110,9 +121,9 @@ class NeoDiscovery:
     @classmethod
     def discover(
         cls,
-        root_executor: Optional[RootExecutor] = None,
-        storage_root: Optional[Path] = None,
-    ) -> Optional[NeoAppInfo]:
+        root_executor: RootExecutor | None = None,
+        storage_root: Path | None = None,
+    ) -> NeoAppInfo | None:
         """Discover installed Neo Backup details dynamically via root/pm/dumpsys inspection."""
         executor = root_executor or RootExecutor()
         has_root, _ = executor.check_root()
@@ -156,9 +167,9 @@ class NeoDiscovery:
         if not version_name:
             return None
 
-        # 3. Resolve exact receiver component dynamically from registered receivers in dumpsys
+        # 3. Resolve exact receiver component dynamically
         receiver_comp = None
-        # Look for receiver classes containing CommandReceiver or schedule receiver
+        # Check if dumpsys contains explicit CommandReceiver reference
         rec_match = re.search(
             rf"({re.escape(installed_pkg)}/[a-zA-Z0-9_.]*CommandReceiver)",
             dump_out
@@ -166,13 +177,23 @@ class NeoDiscovery:
         if rec_match:
             receiver_comp = rec_match.group(1).strip()
         else:
-            # Fallback scan for any registered receiver in the package
-            alt_match = re.search(
-                rf"({re.escape(installed_pkg)}/[a-zA-Z0-9_.]+Receiver)",
+            # Check for ScheduleReceiver in dumpsys
+            sched_match = re.search(
+                rf"({re.escape(installed_pkg)}/[a-zA-Z0-9_.]*ScheduleReceiver)",
                 dump_out
             )
-            if alt_match:
-                receiver_comp = alt_match.group(1).strip()
+            if sched_match:
+                receiver_comp = sched_match.group(1).strip()
+            else:
+                # Check if package has any registered receiver in dumpsys to confirm receiver subsystem
+                pkg_rec_match = re.search(
+                    rf"({re.escape(installed_pkg)}/[a-zA-Z0-9_.]+Receiver)",
+                    dump_out
+                )
+                if pkg_rec_match:
+                    receiver_comp = f"{installed_pkg}/com.machiav3lli.backup.manager.services.CommandReceiver"
+                else:
+                    return None
 
         if not receiver_comp or not _COMPONENT_NAME_REGEX.match(receiver_comp):
             return None
@@ -192,10 +213,10 @@ class NeoDiscovery:
 class NeoSelection:
     """Manages creation, hashing, and verification of !-SELECTIONS files."""
     
-    def __init__(self, selection_dir: Optional[Path] = None):
+    def __init__(self, selection_dir: Path | None = None):
         self.selection_dir = selection_dir or (Path("/sdcard/NeoBackup") / "!-SELECTIONS")
 
-    def write_selection(self, name: str, packages: List[str]) -> Tuple[Path, str]:
+    def write_selection(self, name: str, packages: list[str]) -> tuple[Path, str]:
         """Write canonical package list to selection file atomically."""
         if not _SELECTION_NAME_REGEX.match(name):
             raise ValueError(f"Invalid selection name: '{name}', must match alphanumeric/underscore/hyphen")
@@ -217,7 +238,7 @@ class NeoSelection:
 
         return target_path, content_hash
 
-    def verify_selection(self, selection_file: Path, expected_packages: List[str]) -> bool:
+    def verify_selection(self, selection_file: Path, expected_packages: list[str]) -> bool:
         """Verify that selection file contents strictly match expected packages."""
         if not selection_file.is_file():
             return False
@@ -229,12 +250,12 @@ class NeoCompletionObserver:
     """Observes and validates real backup freshness, rejecting stale pre-existing files."""
 
     @staticmethod
-    def capture_pre_baseline(packages: List[str], backup_root: Path) -> Dict[str, Dict[str, Tuple[float, int]]]:
+    def capture_pre_baseline(packages: list[str], backup_root: Path) -> dict[str, dict[str, tuple[float, int]]]:
         """Capture mtime and size of all existing .properties files per package before trigger."""
-        baseline: Dict[str, Dict[str, Tuple[float, int]]] = {}
+        baseline: dict[str, dict[str, tuple[float, int]]] = {}
         for pkg in packages:
             pkg_dir = backup_root / pkg
-            pkg_files: Dict[str, Tuple[float, int]] = {}
+            pkg_files: dict[str, tuple[float, int]] = {}
             if pkg_dir.is_dir():
                 for prop_file in pkg_dir.glob("*.properties"):
                     try:
@@ -249,7 +270,7 @@ class NeoCompletionObserver:
     def check_fresh_evidence(
         pkg: str,
         backup_root: Path,
-        pre_pkg_baseline: Dict[str, Tuple[float, int]],
+        pre_pkg_baseline: dict[str, tuple[float, int]],
         start_time: float,
     ) -> bool:
         """Verify if pkg has at least one fresh .properties file created/modified after start_time."""
@@ -276,10 +297,10 @@ class NeoBackupProvider:
     
     def __init__(
         self,
-        root_executor: Optional[RootExecutor] = None,
-        discovery: Optional[NeoDiscovery] = None,
-        selection_mgr: Optional[NeoSelection] = None,
-        observer: Optional[NeoCompletionObserver] = None,
+        root_executor: RootExecutor | None = None,
+        discovery: NeoDiscovery | None = None,
+        selection_mgr: NeoSelection | None = None,
+        observer: NeoCompletionObserver | None = None,
     ):
         self.root_executor = root_executor or RootExecutor()
         self.discovery = discovery or NeoDiscovery()
@@ -288,9 +309,9 @@ class NeoBackupProvider:
 
     def verify_completion_proof(
         self,
-        expected_packages: List[str],
-        package_results: Dict[str, bool]
-    ) -> Tuple[bool, List[str]]:
+        expected_packages: list[str],
+        package_results: dict[str, bool]
+    ) -> tuple[bool, list[str]]:
         """Prove that every package in expected_packages successfully completed."""
         missing = []
         for pkg in expected_packages:
@@ -301,12 +322,12 @@ class NeoBackupProvider:
     def execute_backup(
         self,
         operation_id: str,
-        packages: List[str],
+        packages: list[str],
         profile_path: Path,
         schedule_name: str = "aot_m1_selection",
         timeout_seconds: float = 300.0,
         poll_interval: float = 1.0,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Execute non-dry-run backup of all selected packages via Neo Backup."""
         # 1. Root Gate
         has_root, root_msg = self.root_executor.check_root()
@@ -329,7 +350,7 @@ class NeoBackupProvider:
         if not _COMPONENT_NAME_REGEX.match(neo_info.receiver_component):
             raise BackupExecutionError(f"Invalid receiver component name: '{neo_info.receiver_component}'")
 
-        trigger_cmd = f"PATH=/system/bin:/system/xbin am broadcast -a schedule -e name '{schedule_name}' -n '{neo_info.receiver_component}'"
+        trigger_cmd = f"PATH=/system/bin:/system/xbin am broadcast --user 0 -a schedule -e name '{schedule_name}' -n '{neo_info.receiver_component}'"
         rc, out, err = self.root_executor.run_root_command(trigger_cmd, timeout=15.0)
         if rc != 0:
             raise BackupExecutionError(
@@ -339,7 +360,7 @@ class NeoBackupProvider:
 
         # 6. Bounded Completion Observation Loop
         deadline = time.time() + timeout_seconds
-        proven_packages: Set[str] = set()
+        proven_packages: set[str] = set()
 
         while time.time() <= deadline:
             for pkg in packages:
@@ -365,6 +386,7 @@ class NeoBackupProvider:
                     "total_expected": len(packages),
                     "proven_count": len(proven_packages),
                     "missing_packages": missing_pkgs,
+                    "packages_missing": missing_pkgs,
                     "provider": neo_info.package_name,
                     "version": neo_info.version_name,
                     "selection_hash": selection_hash,
