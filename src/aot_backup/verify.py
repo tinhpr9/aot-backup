@@ -6,6 +6,7 @@ import tarfile
 from pathlib import Path
 from typing import Any
 
+from aot_backup.apk import extract_cert_from_apk, parse_package_name_from_apk
 from aot_backup.errors import AotBackupError, ReasonCode
 from aot_backup.providers.neo import _PACKAGE_NAME_REGEX
 from aot_backup.sanitizer import sanitize_string
@@ -246,6 +247,20 @@ class SnapshotVerifier:
                 if base_sha != base_info["sha256"]:
                     msg = f"SHA-256 mismatch for base APK of '{pkg}': expected {base_info['sha256']}, got {base_sha}"
                     return False, msg, {"verify_state": "REJECTED", "error": msg, "failing_package": pkg}
+
+                # Verify APK Package Identity from AndroidManifest.xml
+                actual_pkg = parse_package_name_from_apk(base_apk_path)
+                if actual_pkg and actual_pkg != pkg:
+                    msg = f"APK package identity mismatch for '{pkg}': AndroidManifest declares '{actual_pkg}'"
+                    return False, msg, {"verify_state": "REJECTED", "error": msg, "failing_package": pkg}
+
+                # Verify Signing Certificate SHA-256 if Declared
+                declared_cert = apk_payload.get("signing_cert_sha256")
+                if declared_cert:
+                    actual_cert, _ = extract_cert_from_apk(base_apk_path)
+                    if actual_cert and actual_cert != declared_cert:
+                        msg = f"Signing certificate SHA-256 mismatch for '{pkg}': expected {declared_cert}, got {actual_cert}"
+                        return False, msg, {"verify_state": "REJECTED", "error": msg, "failing_package": pkg}
 
                 # Verify Split APKs
                 for split in apk_payload.get("split_apks", []):

@@ -122,7 +122,7 @@ def test_apk_manager_discovers_single_base_apk():
     assert meta["split_apk_paths"] == []
     assert meta["version_code"] == 42
     assert meta["version_name"] == "1.2.3"
-    assert meta["signing_digest"] == "abcd1234"
+    assert meta["dumpsys_token"] == "abcd1234"
 
 
 def test_apk_manager_discovers_base_plus_multiple_splits():
@@ -424,4 +424,91 @@ def test_restore_fails_closed_when_pm_install_fails(tmp_path):
     assert "failed to install package" in str(exc_info.value).lower()
     # Data directory must NOT have been mutated
     assert not (data_root / "com.example.failinst").exists()
+
+
+def test_apk_discovery_order_when_split_appears_first():
+    """RED TEST 1: PackageApkManager identifies base.apk correctly even when splits precede it."""
+    mock_executor = MagicMock()
+    mock_executor.run_root_command.side_effect = [
+        # Out-of-order pm path output
+        (0, "package:/data/app/com.example.order-xyz==/split_config.en.apk\n"
+            "package:/data/app/com.example.order-xyz==/base.apk\n"
+            "package:/data/app/com.example.order-xyz==/split_config.arm64_v8a.apk\n", ""),
+        # dumpsys package output
+        (0, "versionCode=123\nversionName=1.2.3\n", ""),
+    ]
+    
+    manager = PackageApkManager(root_executor=mock_executor)
+    found, msg, meta = manager.discover_package_apks("com.example.order")
+    
+    assert found is True
+    assert meta["base_apk_path"] == "/data/app/com.example.order-xyz==/base.apk"
+    assert len(meta["split_apk_paths"]) == 2
+    # Deterministic sorting
+    assert meta["split_apk_paths"][0] == "/data/app/com.example.order-xyz==/split_config.arm64_v8a.apk"
+    assert meta["split_apk_paths"][1] == "/data/app/com.example.order-xyz==/split_config.en.apk"
+
+
+def test_apk_discovery_rejects_duplicate_split_names():
+    """RED TEST 2: PackageApkManager rejects duplicate split filenames."""
+    mock_executor = MagicMock()
+    mock_executor.run_root_command.side_effect = [
+        (0, "package:/data/app/com.example.dup-xyz==/base.apk\n"
+            "package:/data/app/com.example.dup-xyz==/split_config.en.apk\n"
+            "package:/data/app/com.example.dup-abc==/split_config.en.apk\n", ""),
+    ]
+    
+    manager = PackageApkManager(root_executor=mock_executor)
+    found, msg, meta = manager.discover_package_apks("com.example.dup")
+    
+    assert found is False
+    assert "duplicate split" in msg.lower()
+
+
+def test_restore_fails_closed_when_post_install_version_code_mismatches(tmp_path):
+    """RED TEST 3: SafeRestoreEngine blocks restore if post-install versionCode mismatches."""
+    storage_root = tmp_path / "storage"
+    data_root = tmp_path / "data"
+    data_root.mkdir(parents=True)
+    
+    snap_id, snap_dir = _create_m3_snapshot_with_apks(storage_root, "op-vc-mismatch", "com.example.vc")
+    
+    mock_executor = MagicMock()
+    mock_executor.check_root.return_value = (True, "uid=0")
+    
+    # State tracking
+    is_installed = False
+    
+    def fake_run_root(cmd, timeout=30.0):
+        nonlocal is_installed
+        if "pm path com.example.vc" in cmd:
+            if is_installed:
+                return 0, "package:/data/app/com.example.vc-xyz==/base.apk\n", ""
+            return 1, "", "package not found"
+        if "pm install -r -d" in cmd:
+            is_installed = True
+            return 0, "Success\n", ""
+        if "dumpsys package com.example.vc" in cmd:
+            # Return mismatching versionCode 99 instead of 100
+            return 0, "versionCode=99\nversionName=1.0.0\n", ""
+        return 0, "", ""
+        
+    mock_executor.run_root_command.side_effect = fake_run_root
+    
+    engine = SafeRestoreEngine(
+        root_executor=mock_executor,
+        storage_root=storage_root,
+        data_roots=[data_root],
+    )
+    
+    with pytest.raises(RestoreExecutionError) as exc_info:
+        engine.execute_restore(
+            operation_id="op-vc-mismatch-01",
+            snapshot_id=snap_id,
+            packages=["com.example.vc"],
+        )
+    assert "versioncode mismatch" in str(exc_info.value).lower()
+    # Data directory must NOT have been mutated
+    assert not (data_root / "com.example.vc").exists()
+
 

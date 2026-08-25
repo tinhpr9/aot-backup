@@ -160,6 +160,9 @@ class SafeRestoreEngine:
                     package_name=pkg,
                     base_apk=base_apk_path,
                     split_apks=split_apk_paths,
+                    expected_version_code=apk_payload.get("version_code"),
+                    expected_version_name=apk_payload.get("version_name"),
+                    expected_signing_cert=apk_payload.get("signing_cert_sha256"),
                 )
                 if not inst_success:
                     raise RestoreExecutionError(
