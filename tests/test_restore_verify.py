@@ -412,6 +412,7 @@ def test_cli_verify_and_restore_commands(tmp_path):
     with patch("aot_backup.verify.DEFAULT_STORAGE_ROOT", storage_root), \
          patch("aot_backup.restore.DEFAULT_STORAGE_ROOT", storage_root), \
          patch("aot_backup.restore.DEFAULT_DATA_ROOTS", [data_root]), \
+         patch("aot_backup.providers.neo.get_current_process_kernel_uid", return_value=0), \
          patch.object(RootExecutor, "check_root", return_value=(True, "uid=0")):
         
         # 1. CLI Verify
