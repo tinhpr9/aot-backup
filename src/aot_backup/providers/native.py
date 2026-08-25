@@ -40,8 +40,11 @@ _WORKER_SCRIPT = (
     "            for name in dirs + files:\n"
     "                full_path = os.path.join(root, name)\n"
     "                rel_path = os.path.relpath(full_path, os.path.dirname(src_dir))\n"
-    "                tar.add(full_path, arcname=rel_path, recursive=False)\n"
-    "                file_count += 1\n"
+    "                try:\n"
+    "                    tar.add(full_path, arcname=rel_path, recursive=False)\n"
+    "                    file_count += 1\n"
+    "                except FileNotFoundError:\n"
+    "                    continue\n"
     "    with open(tmp_dest, 'rb') as f:\n"
     "        while chunk := f.read(65536):\n"
     "            sha256.update(chunk)\n"
@@ -159,6 +162,8 @@ class NativeTarProvider:
                         try:
                             tar.add(full_path, arcname=rel_path, recursive=False)
                             file_count += 1
+                        except FileNotFoundError:
+                            continue
                         except Exception as add_err:
                             if isinstance(add_err, PermissionError):
                                 return self._archive_via_root_worker(package_name, source_dir, destination_archive)

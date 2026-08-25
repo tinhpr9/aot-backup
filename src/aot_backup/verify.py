@@ -79,10 +79,42 @@ class SnapshotVerifier:
         if member.issym():
             target = member.linkname
             if target.startswith("/") or target.startswith("\\"):
-                return False, f"Symlink member '{name}' points to forbidden absolute target: '{target}'"
-            target_parts = [p for p in Path(target).parts if p != "."]
-            if ".." in target_parts:
-                return False, f"Symlink member '{name}' contains '..' directory traversal in link target: '{target}'"
+                # Check for PRoot / Linux container guest rootfs absolute symlinks
+                if package_name == "com.termux" and ("/containers/" in name or "/rootfs/" in name or "/proot" in name):
+                    guest_allowed = ("/usr/", "/bin/", "/sbin/", "/lib", "/etc/", "/var/", "/opt/", "/run", "/tmp", "/dev", "/proc", "/sys", "/root", "/home")
+                    if any(target == g or target.startswith(g) for g in guest_allowed):
+                        return True, "Container guest symlink valid"
+
+                # Check for Termux ~/storage shared storage symlinks
+                if package_name == "com.termux" and (name.startswith("com.termux/files/home/storage") or "/storage/" in name):
+                    storage_allowed = ("/storage/emulated/0", "/sdcard", "/storage/")
+                    if any(target == s or target.startswith(s) for s in storage_allowed):
+                        return True, "Termux storage symlink valid"
+
+                allowed_prefixes = (
+                    f"/data/data/{package_name}/",
+                    f"/data/data/{package_name}",
+                    f"/data/user/0/{package_name}/",
+                    f"/data/user/0/{package_name}",
+                )
+                if not any(target == p or target.startswith(p) for p in allowed_prefixes):
+                    return False, f"Symlink member '{name}' points to forbidden absolute target: '{target}'"
+            else:
+                member_parent = Path(name).parent
+                resolved_target = member_parent / target
+                norm_parts: list[str] = []
+                for part in resolved_target.parts:
+                    if part == "." or not part:
+                        continue
+                    elif part == "..":
+                        if norm_parts:
+                            norm_parts.pop()
+                        else:
+                            return False, f"Symlink member '{name}' contains '..' directory traversal escaping sandbox: '{target}'"
+                    else:
+                        norm_parts.append(part)
+                if not norm_parts or norm_parts[0] != package_name:
+                    return False, f"Symlink member '{name}' escapes package sandbox: '{target}'"
 
         # 6. Hardlink Escape Defense
         if member.islnk():

@@ -25,7 +25,7 @@ _RESTORE_WORKER_SCRIPT = (
     "        for member in tar.getmembers():\n"
     "            if member.name.startswith('/') or '..' in member.name.split('/'):\n"
     "                raise ValueError(f'Dangerous path in member: {member.name}')\n"
-    "            tar.extract(member, path=staging_dir, filter='data' if hasattr(tarfile, 'data_filter') else None)\n"
+    "            tar.extract(member, path=staging_dir, filter='tar' if hasattr(tarfile, 'tar_filter') else None)\n"
     "    print('OK')\n"
     "except Exception as e:\n"
     "    print(f'ERROR: {e}', file=sys.stderr)\n"
@@ -205,7 +205,7 @@ class SafeRestoreEngine:
             )
 
             # Extract archive into staging directory under root authority
-            code, stdout, stderr = self.root_executor.run_root_command(extract_cmd)
+            code, stdout, stderr = self.root_executor.run_root_command(extract_cmd, timeout=600.0)
             if code != 0 or "OK" not in stdout:
                 self.root_executor.run_root_command(f"rm -rf {shlex.quote(str(staging_dir))}")
                 raise RestoreExecutionError(

@@ -128,6 +128,8 @@ def test_handoff_script_has_zero_termux_dependencies(tmp_path):
         staged_pkg_dir=tmp_path / "staged" / "com.termux",
         target_live_dir=tmp_path / "data" / "com.termux",
         result_file=tmp_path / "handoff" / "result.json",
+        termux_uid=10104,
+        termux_gid=10104,
     )
 
     # Shell interpreter must be Android /system/bin/sh
@@ -158,6 +160,8 @@ def test_handoff_prepare_and_extract_staging(tmp_path):
     mock_executor.check_root.return_value = (True, "kernel uid=0")
 
     def fake_run(cmd, *args, **kwargs):
+        if "dumpsys" in cmd and "com.termux" in cmd:
+            return (0, "  userId=10104\n", "")
         if "test -d" in cmd:
             return (0, "1\n", "")
         if "cat <<'EOF" in cmd:
