@@ -78,6 +78,8 @@ class RootExecutor:
             cls._cached_su_bin = None
 
         candidates = [
+            "/system/xbin/mciu",
+            "/system/bin/mciu",
             "/system/bin/su",
             "/system/xbin/su",
             "/sbin/su",
@@ -137,8 +139,14 @@ class RootExecutor:
                 f"Android kernel root unavailable (process kernel UID={kernel_uid}, no verified Android su found)"
             )
 
+        env_prefix = (
+            "export PATH=/data/data/com.termux/files/usr/bin:/system/bin:/system/xbin:$PATH; "
+            "export LD_LIBRARY_PATH=/data/data/com.termux/files/usr/lib:$LD_LIBRARY_PATH; "
+        )
+        full_command = env_prefix + command_str
+
         try:
-            cmd = [su_bin, "-c", command_str]
+            cmd = [su_bin, "-c", full_command]
             res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout)
             return res.returncode, res.stdout, sanitize_string(res.stderr)
         except subprocess.TimeoutExpired:

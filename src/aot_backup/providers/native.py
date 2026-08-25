@@ -3,7 +3,6 @@ import hashlib
 import json
 import os
 import shlex
-import sys
 import tarfile
 import time
 from datetime import datetime, timezone
@@ -105,7 +104,7 @@ class NativeTarProvider:
         tmp_archive = destination_archive.with_suffix(".tmp")
         tmp_archive.parent.mkdir(parents=True, exist_ok=True)
 
-        py_bin = sys.executable or "python3"
+        py_bin = "python3"
         cmd = (
             f"{shlex.quote(py_bin)} -c {shlex.quote(_WORKER_SCRIPT)} "
             f"{shlex.quote(str(source_dir))} "

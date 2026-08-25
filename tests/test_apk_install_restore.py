@@ -494,6 +494,7 @@ def test_restore_fails_closed_when_pm_install_fails(tmp_path):
     mock_executor.check_root.return_value = (True, "uid=0")
     mock_executor.run_root_command.side_effect = [
         (1, "", "package not found"),  # pm path check
+        (0, "0", ""),  # test -e target_live_dir
         (1, "Failure [INSTALL_FAILED_INSUFFICIENT_STORAGE]", ""),  # pm install
     ]
 

@@ -1,7 +1,6 @@
 """Safe transactional Android app data restore engine (M2)."""
 import json
 import shlex
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -137,7 +136,10 @@ class SafeRestoreEngine:
 
             # Check if package is installed on the target device
             is_pkg_installed, _, _ = self.apk_manager.discover_package_apks(pkg)
-            if not is_pkg_installed and not target_live_dir.exists():
+            c_live, o_live, _ = self.root_executor.run_root_command(f"test -e {shlex.quote(str(target_live_dir))} && echo 1 || echo 0")
+            has_existing_live = (c_live == 0 and o_live.strip() == "1")
+
+            if not is_pkg_installed and not has_existing_live:
                 if not apk_payload or not apk_payload.get("has_apk"):
                     raise RestoreExecutionError(
                         f"Package '{pkg}' is not installed on device and snapshot is DATA_ONLY. Fresh install requires install-capable snapshot.",
@@ -175,14 +177,13 @@ class SafeRestoreEngine:
             if not archive_path.is_absolute():
                 archive_path = manifest_file.parent / archive_path
             parent_dir = target_live_dir.parent
-            parent_dir.mkdir(parents=True, exist_ok=True)
 
             staging_dir = parent_dir / f".aot_staging_{operation_id}_{pkg}"
             rollback_dir = parent_dir / f".aot_rollback_{operation_id}_{pkg}"
 
-            staging_dir.mkdir(parents=True, exist_ok=True)
+            self.root_executor.run_root_command(f"mkdir -p {shlex.quote(str(staging_dir))}")
 
-            py_bin = sys.executable or "python3"
+            py_bin = "python3"
             extract_cmd = (
                 f"{shlex.quote(py_bin)} -c {shlex.quote(_RESTORE_WORKER_SCRIPT)} "
                 f"{shlex.quote(str(archive_path))} "
@@ -200,7 +201,8 @@ class SafeRestoreEngine:
                 )
 
             staged_pkg_data = staging_dir / pkg
-            if not staged_pkg_data.exists():
+            c_staged, o_staged, _ = self.root_executor.run_root_command(f"test -d {shlex.quote(str(staged_pkg_data))} && echo 1 || echo 0")
+            if c_staged != 0 or o_staged.strip() != "1":
                 self.root_executor.run_root_command(f"rm -rf {shlex.quote(str(staging_dir))}")
                 raise RestoreExecutionError(
                     f"Staged data missing package directory for '{pkg}'",
@@ -211,7 +213,8 @@ class SafeRestoreEngine:
             self.root_executor.run_root_command(f"/system/bin/am force-stop {shlex.quote(pkg)}")
 
             # Atomic Swap & Rollback capture
-            has_existing_live = target_live_dir.exists()
+            c_live2, o_live2, _ = self.root_executor.run_root_command(f"test -e {shlex.quote(str(target_live_dir))} && echo 1 || echo 0")
+            has_existing_live = (c_live2 == 0 and o_live2.strip() == "1")
             rollback_captured = False
 
             try:

@@ -87,7 +87,9 @@ def test_run_root_command_under_proot_uses_verified_su():
         assert stdout == "Success\n"
         mock_run.assert_called_once()
         args = mock_run.call_args[0][0]
-        assert args == ["/system/bin/su", "-c", "pm uninstall com.example"]
+        assert args[0] == "/system/bin/su"
+        assert args[1] == "-c"
+        assert "pm uninstall com.example" in args[2]
     RootExecutor._cached_su_bin = None
 
 
