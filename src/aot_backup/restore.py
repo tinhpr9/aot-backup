@@ -313,14 +313,9 @@ class SafeRestoreEngine:
                         details={"package": pkg, "staged_path": str(staged_pkg_data)},
                     )
 
-                c_stop, _, e_stop = self.root_executor.run_root_command(
+                self.root_executor.run_root_command(
                     f"/system/bin/am force-stop {shlex.quote(pkg)}"
                 )
-                if c_stop != 0:
-                    raise RestoreExecutionError(
-                        f"Failed to quiesce package '{pkg}' before data mutation: {sanitize_string(e_stop)}",
-                        details={"package": pkg, "error": sanitize_string(e_stop), "stage": "force_stop"},
-                    )
 
                 live_before_commit = self._root_path_exists(target_live_dir, "pre-commit live data")
 

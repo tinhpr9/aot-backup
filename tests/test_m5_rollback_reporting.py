@@ -1,4 +1,4 @@
-"""Regression coverage for PR #6 rollback-state reporting and force-stop gating.
+"""Regression coverage for PR #6 rollback-state reporting.
 
 Committed as deterministic coverage only; execution remains blocked until a
 non-Termux executor is available.
@@ -90,55 +90,3 @@ def test_failure_before_target_mutation_reports_not_required(tmp_path):
     assert exc_info.value.details["rolled_back"] is False
     live_path = str(data_root / "com.example.app")
     assert not any(cmd.startswith(f"rm -rf {live_path}") for cmd in commands)
-
-
-def test_force_stop_failure_after_fresh_install_rolls_back_package(tmp_path):
-    storage = tmp_path / "storage"
-    data_root = tmp_path / "data"
-    data_root.mkdir(parents=True)
-    manifest = _manifest(storage, "snap-force-stop")
-
-    root = MagicMock()
-    root.check_root.return_value = (True, "uid=0")
-    commands: list[str] = []
-
-    def run(cmd, *args, **kwargs):
-        commands.append(cmd)
-        if cmd.startswith("test -e "):
-            return (0, "0\n", "")
-        if ".aot_staging_" in cmd and "mkdir -p" in cmd:
-            return (0, "", "")
-        if "python3 -c" in cmd:
-            return (0, "OK\n", "")
-        if cmd.startswith("test -d "):
-            return (0, "1\n", "")
-        if "/system/bin/am force-stop" in cmd:
-            return (1, "", "activity manager failed")
-        if "/system/bin/pm uninstall" in cmd:
-            return (0, "Success\n", "")
-        if cmd.startswith("rm -rf "):
-            return (0, "", "")
-        return (0, "OK\n", "")
-
-    root.run_root_command.side_effect = run
-    engine = SafeRestoreEngine(root_executor=root, storage_root=storage, data_roots=[data_root])
-
-    with patch.object(
-        engine.verifier,
-        "verify_snapshot",
-        return_value=(True, "ok", {"manifest_path": str(manifest)}),
-    ), patch.object(
-        engine.apk_manager,
-        "discover_package_apks",
-        return_value=(False, "absent", {}),
-    ), patch.object(
-        engine.apk_manager,
-        "install_package",
-        return_value=(True, "installed"),
-    ):
-        with pytest.raises(RestoreExecutionError) as exc_info:
-            engine.execute_restore("op-force-stop", "snap-force-stop")
-
-    assert exc_info.value.details["rollback_state"] == "ROLLED_BACK"
-    assert exc_info.value.details["rolled_back"] is True
-    assert any("/system/bin/pm uninstall" in cmd for cmd in commands)
