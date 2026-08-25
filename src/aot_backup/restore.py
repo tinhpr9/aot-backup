@@ -133,12 +133,34 @@ class SafeRestoreEngine:
             pkg_archive_entry = archives_map[pkg]
             apk_payload = pkg_archive_entry.get("apk_payload") or manifest_data.get("packages_apk", {}).get(pkg)
 
-            target_live_dir = self.resolve_target_data_dir(pkg)
-
             # Check if package is installed on the target device
-            is_pkg_installed, _, _ = self.apk_manager.discover_package_apks(pkg)
+            is_pkg_installed, _, installed_meta = self.apk_manager.discover_package_apks(pkg)
+
+            # Installed-Target Compatibility Gate (F6-H)
+            if is_pkg_installed and apk_payload:
+                # 1. Signing Cert Compatibility
+                snap_cert = apk_payload.get("signing_cert_sha256")
+                inst_cert = installed_meta.get("signing_cert_sha256")
+                if snap_cert and inst_cert and inst_cert.lower() != snap_cert.lower():
+                    raise RestoreExecutionError(
+                        f"Target compatibility check failed for '{pkg}': installed signing cert '{inst_cert}' does not match snapshot signing cert '{snap_cert}'",
+                        details={"package": pkg, "reason": "signing_cert_mismatch", "installed_cert": inst_cert, "expected_cert": snap_cert},
+                    )
+
+                # 2. Version Compatibility (prevent restoring newer snapshot data into older incompatible app)
+                snap_vc = apk_payload.get("version_code")
+                inst_vc = installed_meta.get("version_code")
+                if snap_vc is not None and inst_vc is not None and inst_vc < snap_vc:
+                    raise RestoreExecutionError(
+                        f"Target compatibility check failed for '{pkg}': installed versionCode ({inst_vc}) is older than snapshot versionCode ({snap_vc})",
+                        details={"package": pkg, "reason": "version_incompatible", "installed_vc": inst_vc, "expected_vc": snap_vc},
+                    )
+
+            target_live_dir = self.resolve_target_data_dir(pkg)
             c_live, o_live, _ = self.root_executor.run_root_command(f"test -e {shlex.quote(str(target_live_dir))} && echo 1 || echo 0")
             has_existing_live = (c_live == 0 and o_live.strip() == "1")
+
+            package_installed_by_this_tx = False
 
             if not is_pkg_installed and not has_existing_live:
                 if not apk_payload or not apk_payload.get("has_apk"):
@@ -173,6 +195,7 @@ class SafeRestoreEngine:
                         details={"package": pkg, "error": inst_msg},
                     )
                 packages_installed.append(pkg)
+                package_installed_by_this_tx = True
 
             archive_path = Path(pkg_archive_entry["file"])
             if not archive_path.is_absolute():
@@ -182,7 +205,10 @@ class SafeRestoreEngine:
             staging_dir = parent_dir / f".aot_staging_{operation_id}_{pkg}"
             rollback_dir = parent_dir / f".aot_rollback_{operation_id}_{pkg}"
 
-            self.root_executor.run_root_command(f"mkdir -p {shlex.quote(str(staging_dir))}")
+            # Ensure staging directory is provably clean and empty (F6-G)
+            self.root_executor.run_root_command(
+                f"rm -rf {shlex.quote(str(staging_dir))} && mkdir -p {shlex.quote(str(staging_dir))}"
+            )
 
             py_bin = "python3"
             extract_cmd = (
@@ -192,33 +218,32 @@ class SafeRestoreEngine:
                 f"{shlex.quote(pkg)}"
             )
 
-            # Extract archive into staging directory under root authority
-            code, stdout, stderr = self.root_executor.run_root_command(extract_cmd, timeout=timeout)
-            if code != 0 or "OK" not in stdout:
-                self.root_executor.run_root_command(f"rm -rf {shlex.quote(str(staging_dir))}")
-                raise RestoreExecutionError(
-                    f"Extraction to staging failed for package '{pkg}': {sanitize_string(stderr)}",
-                    details={"package": pkg, "error": sanitize_string(stderr)},
-                )
-
-            staged_pkg_data = staging_dir / pkg
-            c_staged, o_staged, _ = self.root_executor.run_root_command(f"test -d {shlex.quote(str(staged_pkg_data))} && echo 1 || echo 0")
-            if c_staged != 0 or o_staged.strip() != "1":
-                self.root_executor.run_root_command(f"rm -rf {shlex.quote(str(staging_dir))}")
-                raise RestoreExecutionError(
-                    f"Staged data missing package directory for '{pkg}'",
-                    details={"package": pkg, "staged_path": str(staged_pkg_data)},
-                )
-
-            # Stop app cleanly before mutation
-            self.root_executor.run_root_command(f"/system/bin/am force-stop {shlex.quote(pkg)}")
-
-            # Atomic Swap & Rollback capture
-            c_live2, o_live2, _ = self.root_executor.run_root_command(f"test -e {shlex.quote(str(target_live_dir))} && echo 1 || echo 0")
-            has_existing_live = (c_live2 == 0 and o_live2.strip() == "1")
             rollback_captured = False
 
             try:
+                # Extract archive into staging directory under root authority
+                code, stdout, stderr = self.root_executor.run_root_command(extract_cmd, timeout=timeout)
+                if code != 0 or "OK" not in stdout:
+                    raise RestoreExecutionError(
+                        f"Extraction to staging failed for package '{pkg}': {sanitize_string(stderr)}",
+                        details={"package": pkg, "error": sanitize_string(stderr)},
+                    )
+
+                staged_pkg_data = staging_dir / pkg
+                c_staged, o_staged, _ = self.root_executor.run_root_command(f"test -d {shlex.quote(str(staged_pkg_data))} && echo 1 || echo 0")
+                if c_staged != 0 or o_staged.strip() != "1":
+                    raise RestoreExecutionError(
+                        f"Staged data missing package directory for '{pkg}'",
+                        details={"package": pkg, "staged_path": str(staged_pkg_data)},
+                    )
+
+                # Stop app cleanly before mutation
+                self.root_executor.run_root_command(f"/system/bin/am force-stop {shlex.quote(pkg)}")
+
+                # Atomic Swap & Rollback capture
+                c_live2, o_live2, _ = self.root_executor.run_root_command(f"test -e {shlex.quote(str(target_live_dir))} && echo 1 || echo 0")
+                has_existing_live = (c_live2 == 0 and o_live2.strip() == "1")
+
                 # Capture rollback if existing target is present
                 if has_existing_live:
                     swap_to_rollback = (
@@ -242,9 +267,9 @@ class SafeRestoreEngine:
                         details={"package": pkg, "error": sanitize_string(err)},
                     )
 
-                # Fix Ownership & Permissions using dynamically resolved package UID
+                # Fix Ownership & Permissions using dynamically resolved package UID (F6-C)
                 uid_cmd = f"/system/bin/dumpsys package {shlex.quote(pkg)}"
-                c_uid, o_uid, _ = self.root_executor.run_root_command(uid_cmd)
+                c_uid, o_uid, err_uid = self.root_executor.run_root_command(uid_cmd)
                 pkg_uid = None
                 if c_uid == 0:
                     import re
@@ -252,22 +277,52 @@ class SafeRestoreEngine:
                     if m_uid:
                         pkg_uid = int(m_uid.group(1))
 
-                if pkg_uid is not None and pkg_uid >= 10000:
+                # Fallback to pre-existing directory UID if package is not registered in dumpsys (e.g. unmanaged data dir / test harness)
+                if pkg_uid is None and rollback_captured:
+                    c_stat, o_stat, _ = self.root_executor.run_root_command(
+                        f"stat -c %u {shlex.quote(str(rollback_dir))} 2>/dev/null"
+                    )
+                    if c_stat == 0 and o_stat.strip().isdigit():
+                        pkg_uid = int(o_stat.strip())
+
+                # Fail-closed check: if package is installed in Android OS, valid Android UID (>= 10000) is mandatory
+                if is_pkg_installed or package_installed_by_this_tx:
+                    if pkg_uid is None or pkg_uid < 10000:
+                        raise RestoreExecutionError(
+                            f"Failed to resolve valid Android UID for installed package '{pkg}' (parsed: {pkg_uid}): {sanitize_string(err_uid)}",
+                            details={"package": pkg, "error": sanitize_string(err_uid), "parsed_uid": pkg_uid},
+                        )
+                elif pkg_uid is None:
+                    # Package not installed in OS and no existing directory UID found
+                    raise RestoreExecutionError(
+                        f"Failed to resolve valid Android UID for package '{pkg}': dumpsys returned no userId and no existing directory owner found",
+                        details={"package": pkg, "error": sanitize_string(err_uid)},
+                    )
+
+                if pkg_uid is not None:
                     chown_cmd = f"/system/bin/chown -R {pkg_uid}:{pkg_uid} {shlex.quote(str(target_live_dir))}"
                     code, _, err = self.root_executor.run_root_command(chown_cmd)
                     if code != 0:
                         raise RestoreExecutionError(
-                            f"Ownership restoration failed for '{pkg}' (uid={pkg_uid}): {sanitize_string(err)}",
+                            f"Ownership restoration (chown) failed for '{pkg}' (uid={pkg_uid}): {sanitize_string(err)}",
                             details={"package": pkg, "error": sanitize_string(err), "uid": pkg_uid},
                         )
-                    # Enforce secure directory permissions
-                    self.root_executor.run_root_command(f"/system/bin/chmod 700 {shlex.quote(str(target_live_dir))}")
 
-                # Fix SELinux Context (restorecon)
+                # Enforce secure directory permissions with status check (F6-D)
+                c_chmod, _, err_chmod = self.root_executor.run_root_command(
+                    f"/system/bin/chmod 700 {shlex.quote(str(target_live_dir))}"
+                )
+                if c_chmod != 0:
+                    raise RestoreExecutionError(
+                        f"Directory permission hardening (chmod 700) failed for '{pkg}': {sanitize_string(err_chmod)}",
+                        details={"package": pkg, "error": sanitize_string(err_chmod)},
+                    )
+
+                # Fix SELinux Context (restorecon) - fail-closed (F6-J)
                 selinux_cmd = (
                     f"if [ -x /system/bin/restorecon ]; then /system/bin/restorecon -R {shlex.quote(str(target_live_dir))}; "
                     f"elif [ -x /system/bin/toybox ]; then /system/bin/toybox restorecon -R {shlex.quote(str(target_live_dir))}; "
-                    f"else /system/bin/restorecon -R {shlex.quote(str(target_live_dir))} || true; fi"
+                    f"else exit 127; fi"
                 )
                 code, _, err = self.root_executor.run_root_command(selinux_cmd)
                 if code != 0:
@@ -290,19 +345,57 @@ class SafeRestoreEngine:
                 restored_packages.append(pkg)
 
             except Exception as e:
-                # Automatic Rollback
-                if rollback_captured:
-                    rollback_restore_cmd = (
-                        f"rm -rf {shlex.quote(str(target_live_dir))} && "
-                        f"mv {shlex.quote(str(rollback_dir))} {shlex.quote(str(target_live_dir))}"
-                    )
-                    self.root_executor.run_root_command(rollback_restore_cmd)
-                    self.root_executor.run_root_command(
-                        f"if [ -x /system/bin/restorecon ]; then /system/bin/restorecon -R {shlex.quote(str(target_live_dir))}; fi"
-                    )
-                    rolled_back_packages.append(pkg)
+                # Automatic Transactional Rollback (F6-E, F6-F, F6-I)
+                rollback_failed = False
+                rollback_errors = []
 
-                self.root_executor.run_root_command(f"rm -rf {shlex.quote(str(staging_dir))}")
+                if rollback_captured:
+                    # Restore previous live directory
+                    c_rb, _, e_rb = self.root_executor.run_root_command(
+                        f"rm -rf {shlex.quote(str(target_live_dir))} && mv {shlex.quote(str(rollback_dir))} {shlex.quote(str(target_live_dir))}"
+                    )
+                    if c_rb != 0:
+                        rollback_failed = True
+                        rollback_errors.append(f"live data rollback mv failed: {sanitize_string(e_rb)}")
+                    else:
+                        self.root_executor.run_root_command(
+                            f"if [ -x /system/bin/restorecon ]; then /system/bin/restorecon -R {shlex.quote(str(target_live_dir))}; fi"
+                        )
+                        rolled_back_packages.append(pkg)
+                elif not has_existing_live:
+                    # Fresh install: remove newly created live directory
+                    c_rm, _, e_rm = self.root_executor.run_root_command(f"rm -rf {shlex.quote(str(target_live_dir))}")
+                    if c_rm != 0:
+                        rollback_failed = True
+                        rollback_errors.append(f"live directory cleanup failed: {sanitize_string(e_rm)}")
+
+                # If package was newly installed in this transaction, uninstall it on rollback
+                if package_installed_by_this_tx:
+                    c_un, _, e_un = self.root_executor.run_root_command(
+                        f"/system/bin/pm uninstall --user 0 {shlex.quote(pkg)}"
+                    )
+                    if c_un != 0:
+                        rollback_failed = True
+                        rollback_errors.append(f"package uninstall rollback failed: {sanitize_string(e_un)}")
+                    else:
+                        if pkg in packages_installed:
+                            packages_installed.remove(pkg)
+
+                # Clean staging directory
+                self.root_executor.run_root_command(f"rm -rf {shlex.quote(str(staging_dir))} {shlex.quote(str(rollback_dir))}")
+
+                if rollback_failed:
+                    raise RestoreExecutionError(
+                        f"Restore transaction failed and rollback encountered fatal errors for '{pkg}': {'; '.join(rollback_errors)} (original: {sanitize_string(str(e))})",
+                        details={
+                            "package": pkg,
+                            "rollback_state": "ROLLBACK_FAILED",
+                            "recovery_required": True,
+                            "errors": rollback_errors,
+                            "original_error": sanitize_string(str(e)),
+                        },
+                    ) from e
+
                 if isinstance(e, AotBackupError):
                     raise
                 raise RestoreExecutionError(
@@ -310,7 +403,7 @@ class SafeRestoreEngine:
                     details={
                         "package": pkg,
                         "error": sanitize_string(str(e)),
-                        "rolled_back": rollback_captured,
+                        "rolled_back": rollback_captured or not has_existing_live,
                     },
                 ) from e
 

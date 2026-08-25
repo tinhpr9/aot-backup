@@ -43,7 +43,7 @@ _WORKER_SCRIPT = (
     "                try:\n"
     "                    tar.add(full_path, arcname=rel_path, recursive=False)\n"
     "                    file_count += 1\n"
-    "                except (FileNotFoundError, OSError):\n"
+    "                except FileNotFoundError:\n"
     "                    pass\n"
     "    with open(tmp_dest, 'rb') as f:\n"
     "        while chunk := f.read(65536):\n"
@@ -194,7 +194,7 @@ class NativeTarProvider:
                             file_count += 1
                         except PermissionError:
                             return self._archive_via_root_worker(package_name, source_dir, destination_archive, timeout=timeout)
-                        except (FileNotFoundError, OSError):
+                        except FileNotFoundError:
                             pass  # transient file deletion during active run
 
             # If in-process walk produced 0 files, check if root authority sees files
@@ -270,6 +270,14 @@ class NativeTarProvider:
         if not has_root:
             raise RootUnavailableError(f"Root check failed: {root_msg}", details={"root_check": root_msg})
 
+        # 2. Snapshot Immutability Check (F6-K)
+        existing_manifest = self.storage_root / operation_id / "manifest.json"
+        if existing_manifest.is_file():
+            raise BackupExecutionError(
+                f"Operation ID '{operation_id}' has already produced a finalized immutable snapshot and cannot be overwritten.",
+                details={"operation_id": operation_id, "manifest": str(existing_manifest), "reason": "snapshot_immutable"},
+            )
+
         op_storage = self.storage_root / operation_id
         op_storage.mkdir(parents=True, exist_ok=True)
 
@@ -306,6 +314,10 @@ class NativeTarProvider:
                         "timeout_type": "activity_timeout",
                     },
                 )
+
+            # Quiesce target package before data capture for consistency (F6-L), NEVER Termux
+            if pkg != "com.termux":
+                self.root_executor.run_root_command(f"/system/bin/am force-stop {shlex.quote(pkg)}")
 
             pkg_data_dir = self.resolve_package_data_dir(pkg)
             if not pkg_data_dir:

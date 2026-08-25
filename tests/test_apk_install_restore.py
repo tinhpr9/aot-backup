@@ -416,7 +416,7 @@ def test_restore_installs_package_from_m3_snapshot_when_absent(tmp_path):
             is_installed = True
             return 0, "Success\n", ""
         if "dumpsys package com.example.fresh" in cmd:
-            return 0, "versionCode=100\nversionName=1.0.0\n", ""
+            return 0, "userId=10123\nversionCode=100\nversionName=1.0.0\n", ""
         if "restorecon" in cmd:
             return 0, "", ""
         import subprocess
