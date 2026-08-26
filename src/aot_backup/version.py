@@ -34,3 +34,10 @@ def get_version() -> str:
 def get_schema_version() -> int:
     """Return canonical schema version integer."""
     return int(get_version_info()["schema_version"])
+
+def get_snapshot_path_format() -> str:
+    """Return the canonical snapshot path-format identifier."""
+    value = get_version_info().get("snapshot_path_format")
+    if not isinstance(value, str) or not value:
+        raise ValueError("Canonical snapshot_path_format is missing or invalid in version.json")
+    return value
