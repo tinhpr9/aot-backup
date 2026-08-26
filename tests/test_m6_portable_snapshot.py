@@ -29,7 +29,7 @@ def _device_a_executor():
 
 def test_m6_snapshot_remains_verifiable_after_transfer_to_new_storage_root(tmp_path):
     """A new snapshot must not embed source-device archive paths."""
-    package = "com.example.portable"
+    package = "com.example.relocate"
     device_a_data = tmp_path / "device-a-data" / package
     device_a_data.mkdir(parents=True)
     (device_a_data / "state.json").write_text('{"portable": true}', encoding="utf-8")
@@ -47,7 +47,7 @@ def test_m6_snapshot_remains_verifiable_after_transfer_to_new_storage_root(tmp_p
         storage_root=source_storage,
         data_roots=[tmp_path / "device-a-data"],
     )
-    result = provider.execute_backup(
+    provider.execute_backup(
         operation_id="op-m6-portable",
         packages=[package],
         profile_path=profile,
@@ -70,7 +70,7 @@ def test_m6_snapshot_remains_verifiable_after_transfer_to_new_storage_root(tmp_p
     shutil.rmtree(source_snapshot)
 
     verifier = SnapshotVerifier(storage_root=target_storage)
-    ok, message, details = verifier.verify_snapshot(result["snapshot_id"])
+    ok, message, details = verifier.verify_snapshot("snap-op-m6-portable")
 
     assert ok is True, message
     assert details["verify_state"] == "VERIFIED"
@@ -79,7 +79,7 @@ def test_m6_snapshot_remains_verifiable_after_transfer_to_new_storage_root(tmp_p
 
 def test_m6_portable_manifest_rejects_absolute_archive_path(tmp_path):
     """Portable format must fail closed if a manifest claims an absolute archive path."""
-    package = "com.example.portable"
+    package = "com.example.absolute"
     snapshot_dir = tmp_path / "storage" / "op-m6-absolute"
     snapshot_dir.mkdir(parents=True)
     manifest = {
@@ -106,4 +106,4 @@ def test_m6_portable_manifest_rejects_absolute_archive_path(tmp_path):
 
     assert ok is False
     assert details["verify_state"] == "REJECTED"
-    assert "relative" in message.lower() or "portable" in message.lower()
+    assert "portable snapshot requires relative archive path" in message.lower()
