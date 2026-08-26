@@ -1,6 +1,6 @@
 """Diagnostic and secret sanitizer for preventing credential leakage."""
 import re
-from typing import Any, Dict, List, Set, Union
+from typing import Any, Dict
 
 _SENSITIVE_KEY_PATTERNS = {
     "password", "secret", "token", "api_key", "apikey", "auth", "authorization",

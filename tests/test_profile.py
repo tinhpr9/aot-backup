@@ -1,5 +1,4 @@
 """Tests for package profile validation, constraints, and canonicalization."""
-import json
 import pytest
 from aot_backup.profile import (
     validate_profile_dict,

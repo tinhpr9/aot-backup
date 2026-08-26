@@ -1,6 +1,6 @@
 """Package profile schema, validation, and canonicalization."""
 import re
-from typing import Any, Dict, List
+from typing import Any, Dict
 from aot_backup.errors import InvalidProfileError
 
 # Android package name regex: segment starts with letter, followed by alphanumeric/underscore. Minimum 2 segments.

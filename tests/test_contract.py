@@ -1,11 +1,8 @@
 """Tests for contract envelopes, schema validation, and reason codes."""
-import json
 import pytest
 from aot_backup.contract import (
     build_envelope,
-    validate_envelope,
     validate_envelope_dict,
-    AotBackupEnvelope,
 )
 from aot_backup.errors import (
     ReasonCode,

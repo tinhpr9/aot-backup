@@ -1,6 +1,5 @@
 """Tests for CLI entrypoint, argument parsing, and top-level commands."""
 import json
-import pytest
 from aot_backup.cli import run_cli
 
 def test_cli_version_command_success():
@@ -25,7 +24,7 @@ def test_cli_unknown_command_fails_closed():
     assert data["reason"] == "INVALID_INPUT"
 
 def test_cli_backup_dry_run_scaffolding(tmp_path):
-    """Backup command in M0 with valid profile returns valid contract envelope."""
+    """Backup dry-run with valid profile returns valid contract envelope."""
     profile_path = tmp_path / "valid_profile.json"
     profile_data = {
         "profile_version": 1,
@@ -44,7 +43,7 @@ def test_cli_backup_dry_run_scaffolding(tmp_path):
     assert data["details"]["app_count"] == 29
 
 def test_cli_restore_dry_run_scaffolding():
-    """Restore command in M0 with snapshot-id returns valid contract envelope."""
+    """Restore command with dry-run returns valid contract envelope."""
     code, output = run_cli(["restore", "--operation-id", "op-r1", "--snapshot-id", "snap-123", "--dry-run", "--json"])
     assert code == 0
     data = json.loads(output)
@@ -54,19 +53,35 @@ def test_cli_restore_dry_run_scaffolding():
     assert data["state"] == "SUCCEEDED"
     assert data["snapshot_id"] == "snap-123"
 
-def test_cli_verify_scaffolding():
-    """Verify command in M0 returns valid envelope."""
-    code, output = run_cli(["verify", "--snapshot-id", "snap-123", "--json"])
+def test_cli_restore_non_dry_run_fails_closed():
+    """Restore non-dry-run fails closed in M1."""
+    code, output = run_cli(["restore", "--operation-id", "op-r1", "--snapshot-id", "snap-123", "--json"])
+    assert code != 0
+    data = json.loads(output)
+    assert data["state"] == "FAILED"
+    assert data["reason"] == "INVALID_INPUT"
+
+def test_cli_verify_dry_run():
+    """Verify command with --dry-run returns SUCCEEDED."""
+    code, output = run_cli(["verify", "--snapshot-id", "snap-123", "--dry-run", "--json"])
     assert code == 0
     data = json.loads(output)
     assert data["operation"] == "verify"
     assert data["snapshot_id"] == "snap-123"
     assert data["state"] == "SUCCEEDED"
 
+def test_cli_verify_non_dry_run_fails_closed():
+    """Verify non-dry-run fails closed in M1 (Finding 4)."""
+    code, output = run_cli(["verify", "--snapshot-id", "snap-123", "--json"])
+    assert code != 0
+    data = json.loads(output)
+    assert data["operation"] == "verify"
+    assert data["state"] == "FAILED"
+    assert data["reason"] == "INVALID_INPUT"
+
 def test_cli_status_scaffolding():
     """Status command queries operation status."""
     code, output = run_cli(["status", "--operation-id", "op-unknown-999", "--json"])
-    # Not found returns REJECTED / INVALID_INPUT
     assert code != 0
     data = json.loads(output)
     assert data["operation"] == "status"
