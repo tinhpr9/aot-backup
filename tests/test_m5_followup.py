@@ -180,6 +180,8 @@ def test_staging_prepare_failure_rolls_back_fresh_install(tmp_path):
 
     def run(cmd, *args, **kwargs):
         commands.append(cmd)
+        if cmd.startswith("/system/bin/pm path "):
+            return (1, "", "package not found")
         if "test -e" in cmd:
             return (0, "0\n", "")
         if "rm -rf" in cmd and ".aot_staging_" in cmd and "mkdir -p" in cmd:
@@ -259,29 +261,32 @@ def test_failed_post_install_verification_is_rolled_back_as_fresh_install(tmp_pa
     root = MagicMock()
     root.check_root.return_value = (True, "uid=0")
     commands: list[str] = []
+    presence_probes = 0
 
     def run(cmd, *args, **kwargs):
+        nonlocal presence_probes
         commands.append(cmd)
+        if cmd.startswith("/system/bin/pm path "):
+            presence_probes += 1
+            if presence_probes == 2:
+                return (0, "package:/data/app/com.example.app/base.apk\n", "")
+            return (1, "", "package not found")
         if "test -e" in cmd:
             return (0, "0\n", "")
         if "pm uninstall" in cmd:
             return (0, "Success\n", "")
+        if cmd.startswith("rm -rf"):
+            return (0, "", "")
         return (0, "", "")
 
     root.run_root_command.side_effect = run
     engine = SafeRestoreEngine(root_executor=root, storage_root=storage, data_roots=[data_root])
 
-    discover_results = [
-        (False, "absent", {}),
-        (True, "installed-but-unverified", {"package_name": "com.example.app"}),
-        (False, "absent-after-uninstall", {}),
-    ]
-
     with patch.object(engine.verifier, "verify_snapshot", return_value=(
         True,
         "ok",
         {"manifest_path": str(storage / "snap-post-install-fail" / "manifest.json")},
-    )), patch.object(engine.apk_manager, "discover_package_apks", side_effect=discover_results), patch.object(
+    )), patch.object(engine.apk_manager, "discover_package_apks", return_value=(False, "absent", {})), patch.object(
         engine.apk_manager,
         "install_package",
         return_value=(False, "Post-install versionCode mismatch"),
@@ -306,6 +311,8 @@ def test_restore_force_stop_failure_fails_before_live_data_commit(tmp_path):
     root.check_root.return_value = (True, "uid=0")
 
     def run(cmd, *args, **kwargs):
+        if cmd.startswith("/system/bin/pm path "):
+            return (1, "", "package not found")
         if "/system/bin/am force-stop" in cmd:
             return (1, "", "activity manager failed")
         res = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True)
