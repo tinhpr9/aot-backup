@@ -3,13 +3,13 @@ import hashlib
 import json
 import os
 import shlex
-import sys
 import tarfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from aot_backup.apk import PackageApkManager
 from aot_backup.errors import AotBackupError
 from aot_backup.providers.neo import (
     _PACKAGE_NAME_REGEX,
@@ -45,8 +45,8 @@ _WORKER_SCRIPT = (
     "    with open(tmp_dest, 'rb') as f:\n"
     "        while chunk := f.read(65536):\n"
     "            sha256.update(chunk)\n"
-    "    size_bytes = os.path.getsize(tmp_dest)\n"
     "    os.replace(tmp_dest, dest_path)\n"
+    "    size_bytes = os.path.getsize(dest_path)\n"
     "    print(json.dumps({'sha256': sha256.hexdigest(), 'size_bytes': size_bytes, 'file_count': file_count}))\n"
     "except Exception as e:\n"
     "    if os.path.exists(tmp_dest):\n"
@@ -69,6 +69,7 @@ class NativeTarProvider:
         self.root_executor = root_executor or RootExecutor()
         self.storage_root = storage_root or DEFAULT_STORAGE_ROOT
         self.data_roots = data_roots or DEFAULT_DATA_ROOTS
+        self.apk_manager = PackageApkManager(root_executor=self.root_executor)
 
     def resolve_package_data_dir(self, package_name: str) -> Path | None:
         """Find the root data directory for a given package across known Android mount roots."""
@@ -103,7 +104,7 @@ class NativeTarProvider:
         tmp_archive = destination_archive.with_suffix(".tmp")
         tmp_archive.parent.mkdir(parents=True, exist_ok=True)
 
-        py_bin = sys.executable or "python3"
+        py_bin = "python3"
         cmd = (
             f"{shlex.quote(py_bin)} -c {shlex.quote(_WORKER_SCRIPT)} "
             f"{shlex.quote(str(source_dir))} "
@@ -291,11 +292,23 @@ class NativeTarProvider:
                     details={"package": pkg, "verification_error": v_msg},
                 )
 
+            # Capture APK and Split-APKs
+            apk_payload = None
+            try:
+                apk_payload = self.apk_manager.capture_package_apks(pkg, op_storage / "apks")
+            except Exception as apk_err:
+                apk_payload = {
+                    "has_apk": False,
+                    "package_name": pkg,
+                    "error": str(apk_err),
+                }
+
             package_archives[pkg] = {
                 "file": str(dest_archive),
                 "sha256": digest,
                 "size_bytes": size_bytes,
                 "file_count": file_count,
+                "apk_payload": apk_payload,
             }
             proven_packages.add(pkg)
             last_activity_time = time.time()
@@ -315,6 +328,13 @@ class NativeTarProvider:
                 },
             )
 
+        # Determine snapshot install capability
+        all_apks_complete = all(
+            package_archives[p].get("apk_payload", {}).get("has_apk") is True
+            for p in proven_packages
+        )
+        install_capability = "COMPLETE" if all_apks_complete else "DATA_ONLY"
+
         # 3. Write Snapshot Manifest
         manifest_data = {
             "schema_version": 1,
@@ -323,10 +343,18 @@ class NativeTarProvider:
             "provider": "aot_native",
             "archive_backend": "pax_tar",
             "archive_format": "tar.gz (POSIX PAX)",
+            "capabilities": {
+                "install_payload": install_capability,
+            },
             "created_at": datetime.now(timezone.utc).isoformat(),
             "profile_path": str(profile_path),
             "app_count": len(packages),
             "packages": sorted(packages),
+            "packages_apk": {
+                p: package_archives[p].get("apk_payload")
+                for p in sorted(packages)
+                if package_archives[p].get("apk_payload")
+            },
             "archives": package_archives,
         }
         manifest_path = op_storage / "manifest.json"
@@ -336,6 +364,9 @@ class NativeTarProvider:
             "provider": "aot_native",
             "archive_backend": "pax_tar",
             "archive_format": "tar.gz (POSIX PAX)",
+            "capabilities": {
+                "install_payload": install_capability,
+            },
             "app_count": len(packages),
             "packages_proven": len(proven_packages),
             "packages_missing": 0,

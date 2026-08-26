@@ -355,25 +355,25 @@ def test_root_executor_ignores_dummy_termux_su_and_picks_working_binary():
     def fake_which(cmd):
         if cmd == "/data/data/com.termux/files/usr/bin/su":
             return "/data/data/com.termux/files/usr/bin/su"
-        if cmd == "su":
-            return "/usr/bin/su"
+        if cmd == "/system/xbin/su":
+            return "/system/xbin/su"
         return None
 
     def fake_run(cmd, *args, **kwargs):
         binary = cmd[0]
         if binary == "/data/data/com.termux/files/usr/bin/su":
             return MagicMock(returncode=1, stdout="No su program found on this device.", stderr="")
-        if binary in ("/usr/bin/su", "su"):
-            return MagicMock(returncode=0, stdout="uid=0(root) gid=0(root)", stderr="")
+        if binary == "/system/xbin/su":
+            return MagicMock(returncode=0, stdout="Uid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n", stderr="")
         return MagicMock(returncode=127, stdout="", stderr="not found")
 
     RootExecutor._cached_su_bin = None
     with patch("shutil.which", side_effect=fake_which), \
          patch("subprocess.run", side_effect=fake_run):
-        su_bin = RootExecutor.find_su_binary()
+        su_bin = RootExecutor.find_su_binary(force_recheck=True)
         assert su_bin is not None
         assert su_bin != "/data/data/com.termux/files/usr/bin/su"
-        assert "su" in su_bin
+        assert su_bin == "/system/xbin/su"
     RootExecutor._cached_su_bin = None
 
 

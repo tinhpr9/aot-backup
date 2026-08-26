@@ -1,10 +1,10 @@
 """Safe transactional Android app data restore engine (M2)."""
 import json
 import shlex
-import sys
 from pathlib import Path
 from typing import Any
 
+from aot_backup.apk import PackageApkManager
 from aot_backup.errors import AotBackupError, ReasonCode
 from aot_backup.providers.native import DEFAULT_DATA_ROOTS, DEFAULT_STORAGE_ROOT
 from aot_backup.providers.neo import (
@@ -52,6 +52,7 @@ class SafeRestoreEngine:
         self.storage_root = storage_root or DEFAULT_STORAGE_ROOT
         self.data_roots = data_roots or DEFAULT_DATA_ROOTS
         self.verifier = SnapshotVerifier(storage_root=self.storage_root)
+        self.apk_manager = PackageApkManager(root_executor=self.root_executor)
 
     def resolve_target_data_dir(self, package_name: str) -> Path:
         """Determine the canonical data directory destination for a package."""
@@ -124,24 +125,65 @@ class SafeRestoreEngine:
 
         restored_packages: list[str] = []
         rolled_back_packages: list[str] = []
+        packages_installed: list[str] = []
 
         # 4. Transactional Per-Package Restore
         for pkg in target_packages:
             pkg_archive_entry = archives_map[pkg]
+            apk_payload = pkg_archive_entry.get("apk_payload") or manifest_data.get("packages_apk", {}).get(pkg)
+
+            target_live_dir = self.resolve_target_data_dir(pkg)
+
+            # Check if package is installed on the target device
+            is_pkg_installed, _, _ = self.apk_manager.discover_package_apks(pkg)
+            c_live, o_live, _ = self.root_executor.run_root_command(f"test -e {shlex.quote(str(target_live_dir))} && echo 1 || echo 0")
+            has_existing_live = (c_live == 0 and o_live.strip() == "1")
+
+            if not is_pkg_installed and not has_existing_live:
+                if not apk_payload or not apk_payload.get("has_apk"):
+                    raise RestoreExecutionError(
+                        f"Package '{pkg}' is not installed on device and snapshot is DATA_ONLY. Fresh install requires install-capable snapshot.",
+                        details={"package": pkg, "reason": "package_uninstalled_data_only"},
+                    )
+
+                # Execute package installation from snapshot
+                base_apk_path = Path(apk_payload["base_apk"]["file"])
+                if not base_apk_path.is_absolute():
+                    base_apk_path = manifest_file.parent / base_apk_path
+
+                split_apk_paths: list[Path] = []
+                for s in apk_payload.get("split_apks", []):
+                    sp = Path(s["file"])
+                    if not sp.is_absolute():
+                        sp = manifest_file.parent / sp
+                    split_apk_paths.append(sp)
+
+                inst_success, inst_msg = self.apk_manager.install_package(
+                    package_name=pkg,
+                    base_apk=base_apk_path,
+                    split_apks=split_apk_paths,
+                    expected_version_code=apk_payload.get("version_code"),
+                    expected_version_name=apk_payload.get("version_name"),
+                    expected_signing_cert=apk_payload.get("signing_cert_sha256"),
+                )
+                if not inst_success:
+                    raise RestoreExecutionError(
+                        f"Failed to install package '{pkg}' from snapshot: {inst_msg}",
+                        details={"package": pkg, "error": inst_msg},
+                    )
+                packages_installed.append(pkg)
+
             archive_path = Path(pkg_archive_entry["file"])
             if not archive_path.is_absolute():
                 archive_path = manifest_file.parent / archive_path
-
-            target_live_dir = self.resolve_target_data_dir(pkg)
             parent_dir = target_live_dir.parent
-            parent_dir.mkdir(parents=True, exist_ok=True)
 
             staging_dir = parent_dir / f".aot_staging_{operation_id}_{pkg}"
             rollback_dir = parent_dir / f".aot_rollback_{operation_id}_{pkg}"
 
-            staging_dir.mkdir(parents=True, exist_ok=True)
+            self.root_executor.run_root_command(f"mkdir -p {shlex.quote(str(staging_dir))}")
 
-            py_bin = sys.executable or "python3"
+            py_bin = "python3"
             extract_cmd = (
                 f"{shlex.quote(py_bin)} -c {shlex.quote(_RESTORE_WORKER_SCRIPT)} "
                 f"{shlex.quote(str(archive_path))} "
@@ -159,7 +201,8 @@ class SafeRestoreEngine:
                 )
 
             staged_pkg_data = staging_dir / pkg
-            if not staged_pkg_data.exists():
+            c_staged, o_staged, _ = self.root_executor.run_root_command(f"test -d {shlex.quote(str(staged_pkg_data))} && echo 1 || echo 0")
+            if c_staged != 0 or o_staged.strip() != "1":
                 self.root_executor.run_root_command(f"rm -rf {shlex.quote(str(staging_dir))}")
                 raise RestoreExecutionError(
                     f"Staged data missing package directory for '{pkg}'",
@@ -170,7 +213,8 @@ class SafeRestoreEngine:
             self.root_executor.run_root_command(f"/system/bin/am force-stop {shlex.quote(pkg)}")
 
             # Atomic Swap & Rollback capture
-            has_existing_live = target_live_dir.exists()
+            c_live2, o_live2, _ = self.root_executor.run_root_command(f"test -e {shlex.quote(str(target_live_dir))} && echo 1 || echo 0")
+            has_existing_live = (c_live2 == 0 and o_live2.strip() == "1")
             rollback_captured = False
 
             try:
@@ -255,5 +299,6 @@ class SafeRestoreEngine:
             "snapshot_id": snapshot_id,
             "app_count": len(restored_packages),
             "packages_restored": restored_packages,
+            "packages_installed": packages_installed,
             "packages_rolled_back": rolled_back_packages,
         }

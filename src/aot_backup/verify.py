@@ -6,6 +6,7 @@ import tarfile
 from pathlib import Path
 from typing import Any
 
+from aot_backup.apk import extract_cert_from_apk, parse_package_name_from_apk
 from aot_backup.errors import AotBackupError, ReasonCode
 from aot_backup.providers.neo import _PACKAGE_NAME_REGEX
 from aot_backup.sanitizer import sanitize_string
@@ -216,15 +217,101 @@ class SnapshotVerifier:
             if not is_pkg_valid:
                 return False, pkg_msg, {"verify_state": "REJECTED", "error": pkg_msg, "failing_package": pkg}
 
+            # 4. Verify APK Payload if Present
+            apk_payload = pkg_entry.get("apk_payload") or manifest_data.get("packages_apk", {}).get(pkg)
+            if apk_payload and isinstance(apk_payload, dict) and apk_payload.get("has_apk"):
+                base_info = apk_payload.get("base_apk")
+                if not base_info or not isinstance(base_info, dict) or "file" not in base_info or "sha256" not in base_info:
+                    msg = f"Package '{pkg}' has incomplete base_apk payload in manifest"
+                    return False, msg, {"verify_state": "REJECTED", "error": msg, "failing_package": pkg}
+
+                base_apk_path = Path(base_info["file"])
+                if not base_apk_path.is_absolute():
+                    base_apk_path = snapshot_dir / base_apk_path
+
+                try:
+                    base_apk_resolved = base_apk_path.resolve()
+                    if not base_apk_resolved.is_relative_to(snapshot_dir_resolved):
+                        msg = f"Base APK path for '{pkg}' escapes snapshot directory: {base_info['file']}"
+                        return False, msg, {"verify_state": "REJECTED", "error": msg, "failing_package": pkg}
+                except Exception as e:
+                    msg = f"Error resolving base APK path for '{pkg}': {sanitize_string(str(e))}"
+                    return False, msg, {"verify_state": "REJECTED", "error": msg, "failing_package": pkg}
+
+                if not base_apk_path.is_file():
+                    msg = f"Base APK file for '{pkg}' not found at: {base_apk_path}"
+                    return False, msg, {"verify_state": "REJECTED", "error": msg, "failing_package": pkg}
+
+                # Verify Base APK SHA-256
+                base_sha = hashlib.sha256(base_apk_path.read_bytes()).hexdigest()
+                if base_sha != base_info["sha256"]:
+                    msg = f"SHA-256 mismatch for base APK of '{pkg}': expected {base_info['sha256']}, got {base_sha}"
+                    return False, msg, {"verify_state": "REJECTED", "error": msg, "failing_package": pkg}
+
+                # Verify APK Package Identity from AndroidManifest.xml (Fails Closed if None or mismatch)
+                actual_pkg = parse_package_name_from_apk(base_apk_path)
+                if actual_pkg is None or actual_pkg != pkg:
+                    msg = f"APK package identity verification failed for '{pkg}': AndroidManifest declares '{actual_pkg}', expected '{pkg}'"
+                    return False, msg, {"verify_state": "REJECTED", "error": msg, "failing_package": pkg}
+
+                # Verify Signing Certificate SHA-256 if Declared (Fails Closed if None or mismatch)
+                declared_cert = apk_payload.get("signing_cert_sha256")
+                if declared_cert:
+                    actual_cert, _, _ = extract_cert_from_apk(base_apk_path)
+                    if actual_cert is None or actual_cert.lower() != declared_cert.lower():
+                        msg = f"Signing certificate SHA-256 mismatch for '{pkg}': expected {declared_cert}, got {actual_cert}"
+                        return False, msg, {"verify_state": "REJECTED", "error": msg, "failing_package": pkg}
+
+                # Verify Split APKs
+                for split in apk_payload.get("split_apks", []):
+                    if not isinstance(split, dict) or "file" not in split or "sha256" not in split:
+                        msg = f"Package '{pkg}' has invalid split APK entry in manifest"
+                        return False, msg, {"verify_state": "REJECTED", "error": msg, "failing_package": pkg}
+
+                    split_path = Path(split["file"])
+                    if not split_path.is_absolute():
+                        split_path = snapshot_dir / split_path
+
+                    try:
+                        split_resolved = split_path.resolve()
+                        if not split_resolved.is_relative_to(snapshot_dir_resolved):
+                            msg = f"Split APK path for '{pkg}' escapes snapshot directory: {split['file']}"
+                            return False, msg, {"verify_state": "REJECTED", "error": msg, "failing_package": pkg}
+                    except Exception as e:
+                        msg = f"Error resolving split APK path for '{pkg}': {sanitize_string(str(e))}"
+                        return False, msg, {"verify_state": "REJECTED", "error": msg, "failing_package": pkg}
+
+                    if not split_path.is_file():
+                        msg = f"Split APK file '{split.get('name')}' for '{pkg}' not found at: {split_path}"
+                        return False, msg, {"verify_state": "REJECTED", "error": msg, "failing_package": pkg}
+
+                    split_sha = hashlib.sha256(split_path.read_bytes()).hexdigest()
+                    if split_sha != split["sha256"]:
+                        msg = f"SHA-256 mismatch for split APK '{split.get('name')}' of '{pkg}': expected {split['sha256']}, got {split_sha}"
+                        return False, msg, {"verify_state": "REJECTED", "error": msg, "failing_package": pkg}
+
             verified_packages.append(pkg)
             total_files += count
             total_bytes += archive_path.stat().st_size
+
+        # Determine install payload capability
+        all_apks_complete = (
+            len(verified_packages) > 0
+            and all(
+                (
+                    (archives[p].get("apk_payload") or manifest_data.get("packages_apk", {}).get(p) or {}).get("has_apk") is True
+                )
+                for p in verified_packages
+            )
+        )
+        install_payload = "COMPLETE" if all_apks_complete else "DATA_ONLY"
 
         return True, "Snapshot cryptographically, structurally, and securely verified", {
             "verify_state": "VERIFIED",
             "snapshot_id": snapshot_id,
             "provider": provider,
             "archive_backend": backend,
+            "install_payload": install_payload,
             "app_count": len(packages),
             "packages_verified": verified_packages,
             "total_files": total_files,
