@@ -88,38 +88,89 @@ class SafeRestoreEngine:
             )
         return out == "1"
 
-    def _probe_user0_package_presence(self, package_name: str) -> bool:
-        """Prove package presence for Android user 0 without treating probe failure as absence."""
-        code, stdout, stderr = self.root_executor.run_root_command(
-            f"/system/bin/pm list packages --user 0 {shlex.quote(package_name)}"
-        )
-        if code != 0:
+    def _probe_package_presence(self, package_name: str) -> bool:
+        """Prove PackageManager presence without converting operational failure into absence."""
+        try:
+            code, stdout, stderr = self.root_executor.run_root_command(
+                f"/system/bin/pm path {shlex.quote(package_name)}"
+            )
+        except Exception as exc:
             raise RestoreExecutionError(
-                f"Unable to prove package state for '{package_name}': {sanitize_string(stderr or stdout)}",
+                f"Unable to prove package state for '{package_name}': {sanitize_string(str(exc))}",
                 details={
                     "package": package_name,
                     "reason": "package_presence_probe_failed",
+                    "error": sanitize_string(str(exc)),
+                },
+            ) from exc
+
+        lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+        package_lines = [line for line in lines if line.startswith("package:") and line[len("package:"):].strip()]
+        if code == 0:
+            if package_lines and len(package_lines) == len(lines):
+                return True
+            raise RestoreExecutionError(
+                f"Unable to prove package state for '{package_name}': PackageManager returned success without valid package paths",
+                details={
+                    "package": package_name,
+                    "reason": "package_presence_probe_invalid_output",
                     "exit_code": code,
                     "output": sanitize_string(stdout),
                     "error": sanitize_string(stderr),
                 },
             )
 
-        lines = [line.strip() for line in stdout.splitlines() if line.strip()]
-        expected = f"package:{package_name}"
-        if expected in lines:
-            return True
-        if not lines or all(line.startswith("package:") for line in lines):
+        diagnostic = f"{stdout}\n{stderr}".strip().lower()
+        absence_markers = (
+            "package not found",
+            "unknown package",
+            "was not found",
+            "not installed",
+        )
+        if code == 1 and not package_lines and (
+            not diagnostic or any(marker in diagnostic for marker in absence_markers)
+        ):
             return False
 
         raise RestoreExecutionError(
-            f"Unable to prove package state for '{package_name}': unexpected PackageManager output",
+            f"Unable to prove package state for '{package_name}': {sanitize_string(stderr or stdout)}",
             details={
                 "package": package_name,
-                "reason": "package_presence_probe_invalid_output",
+                "reason": "package_presence_probe_failed",
+                "exit_code": code,
                 "output": sanitize_string(stdout),
+                "error": sanitize_string(stderr),
             },
         )
+
+    def _discover_package_for_restore(self, package_name: str) -> tuple[bool, dict[str, Any]]:
+        """Return installed metadata or prove absence before any restore mutation."""
+        try:
+            found, message, metadata = self.apk_manager.discover_package_apks(package_name)
+        except Exception as exc:
+            raise RestoreExecutionError(
+                f"Package discovery failed for '{package_name}': {sanitize_string(str(exc))}",
+                details={
+                    "package": package_name,
+                    "reason": "package_discovery_failed",
+                    "error": sanitize_string(str(exc)),
+                },
+            ) from exc
+
+        if found:
+            return True, metadata
+
+        present = self._probe_package_presence(package_name)
+        if present:
+            raise RestoreExecutionError(
+                f"Package discovery for '{package_name}' is inconsistent: PackageManager proves the package exists but APK metadata discovery failed",
+                details={
+                    "package": package_name,
+                    "reason": "package_discovery_inconsistent",
+                    "discovery_message": sanitize_string(message),
+                },
+            )
+        return False, {}
 
     def _selinux_restore_cmd(self, target: Path) -> str:
         quoted = shlex.quote(str(target))
@@ -257,7 +308,7 @@ class SafeRestoreEngine:
             pkg_archive_entry = archives_map[pkg]
             apk_payload = pkg_archive_entry.get("apk_payload") or manifest_data.get("packages_apk", {}).get(pkg)
 
-            is_pkg_installed, _, installed_meta = self.apk_manager.discover_package_apks(pkg)
+            is_pkg_installed, installed_meta = self._discover_package_for_restore(pkg)
             if is_pkg_installed and apk_payload:
                 self._validate_installed_target(pkg, apk_payload, installed_meta)
 
@@ -308,7 +359,7 @@ class SafeRestoreEngine:
                     )
                     if not inst_success:
                         try:
-                            post_install_found = self._probe_user0_package_presence(pkg)
+                            post_install_found = self._probe_package_presence(pkg)
                         except RestoreExecutionError as probe_err:
                             package_state_unknown_after_failed_install = True
                             package_state_probe_error = sanitize_string(str(probe_err))
@@ -537,14 +588,21 @@ class SafeRestoreEngine:
                         rollback_failed = True
                         rollback_errors.append(f"package uninstall rollback failed: {sanitize_string(e_un)}")
                     else:
-                        post_found, _, _ = self.apk_manager.discover_package_apks(pkg)
-                        if post_found:
+                        try:
+                            post_found = self._probe_package_presence(pkg)
+                        except RestoreExecutionError as probe_err:
                             rollback_failed = True
-                            rollback_errors.append("package still installed after rollback uninstall")
+                            rollback_errors.append(
+                                f"package state could not be proven after rollback uninstall: {sanitize_string(str(probe_err))}"
+                            )
                         else:
-                            rollback_performed = True
-                            if pkg in packages_installed:
-                                packages_installed.remove(pkg)
+                            if post_found:
+                                rollback_failed = True
+                                rollback_errors.append("package still installed after rollback uninstall")
+                            else:
+                                rollback_performed = True
+                                if pkg in packages_installed:
+                                    packages_installed.remove(pkg)
 
                 if staging_prepared or rollback_captured:
                     c_cleanup, _, e_cleanup = self.root_executor.run_root_command(
