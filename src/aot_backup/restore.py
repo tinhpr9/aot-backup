@@ -88,6 +88,39 @@ class SafeRestoreEngine:
             )
         return out == "1"
 
+    def _probe_user0_package_presence(self, package_name: str) -> bool:
+        """Prove package presence for Android user 0 without treating probe failure as absence."""
+        code, stdout, stderr = self.root_executor.run_root_command(
+            f"/system/bin/pm list packages --user 0 {shlex.quote(package_name)}"
+        )
+        if code != 0:
+            raise RestoreExecutionError(
+                f"Unable to prove package state for '{package_name}': {sanitize_string(stderr or stdout)}",
+                details={
+                    "package": package_name,
+                    "reason": "package_presence_probe_failed",
+                    "exit_code": code,
+                    "output": sanitize_string(stdout),
+                    "error": sanitize_string(stderr),
+                },
+            )
+
+        lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+        expected = f"package:{package_name}"
+        if expected in lines:
+            return True
+        if not lines or all(line.startswith("package:") for line in lines):
+            return False
+
+        raise RestoreExecutionError(
+            f"Unable to prove package state for '{package_name}': unexpected PackageManager output",
+            details={
+                "package": package_name,
+                "reason": "package_presence_probe_invalid_output",
+                "output": sanitize_string(stdout),
+            },
+        )
+
     def _selinux_restore_cmd(self, target: Path) -> str:
         quoted = shlex.quote(str(target))
         return (
@@ -239,6 +272,8 @@ class SafeRestoreEngine:
             rollback_dir = parent_dir / f".aot_rollback_{operation_id}_{pkg}"
 
             package_installed_by_this_tx = False
+            package_state_unknown_after_failed_install = False
+            package_state_probe_error = ""
             rollback_captured = False
             rollback_performed = False
             committed = False
@@ -272,7 +307,20 @@ class SafeRestoreEngine:
                         expected_signing_cert=apk_payload.get("signing_cert_sha256"),
                     )
                     if not inst_success:
-                        post_install_found, _, _ = self.apk_manager.discover_package_apks(pkg)
+                        try:
+                            post_install_found = self._probe_user0_package_presence(pkg)
+                        except RestoreExecutionError as probe_err:
+                            package_state_unknown_after_failed_install = True
+                            package_state_probe_error = sanitize_string(str(probe_err))
+                            raise RestoreExecutionError(
+                                f"Failed to install package '{pkg}' from snapshot and package state could not be proven: {package_state_probe_error}",
+                                details={
+                                    "package": pkg,
+                                    "error": inst_msg,
+                                    "reason": "post_install_state_unknown",
+                                    "recovery_required": True,
+                                },
+                            ) from probe_err
                         if post_install_found:
                             package_installed_by_this_tx = True
                             packages_installed.append(pkg)
@@ -445,6 +493,13 @@ class SafeRestoreEngine:
             except Exception as e:
                 rollback_failed = False
                 rollback_errors: list[str] = []
+
+                if package_state_unknown_after_failed_install:
+                    rollback_failed = True
+                    rollback_errors.append(
+                        "package state after failed install is unknown; recovery is required before another restore attempt"
+                        + (f": {package_state_probe_error}" if package_state_probe_error else "")
+                    )
 
                 if rollback_captured:
                     c_rb, _, e_rb = self.root_executor.run_root_command(
