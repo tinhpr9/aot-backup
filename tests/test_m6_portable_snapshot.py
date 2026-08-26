@@ -8,6 +8,9 @@ from aot_backup.providers.native import NativeTarProvider
 from aot_backup.verify import SnapshotVerifier
 
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
 def _device_a_executor():
     executor = MagicMock()
     executor.check_root.return_value = (True, "uid=0")
@@ -107,3 +110,46 @@ def test_m6_portable_manifest_rejects_absolute_archive_path(tmp_path):
     assert ok is False
     assert details["verify_state"] == "REJECTED"
     assert "portable snapshot requires relative archive path" in message.lower()
+
+
+def test_m6_malformed_path_format_types_fail_closed(tmp_path):
+    """Untrusted JSON arrays/objects must be rejected rather than crashing verification."""
+    package = "com.example.badformat"
+    storage = tmp_path / "storage"
+
+    for index, bad_format in enumerate(([], {"name": "unexpected"}), start=1):
+        operation_id = f"op-m6-bad-format-{index}"
+        snapshot_dir = storage / operation_id
+        snapshot_dir.mkdir(parents=True)
+        manifest = {
+            "schema_version": 1,
+            "snapshot_id": f"snap-{operation_id}",
+            "operation_id": operation_id,
+            "provider": "aot_native",
+            "archive_backend": "pax_tar",
+            "path_format": bad_format,
+            "packages": [package],
+            "archives": {},
+        }
+        (snapshot_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+        verifier = SnapshotVerifier(storage_root=storage)
+        ok, message, details = verifier.verify_snapshot(f"snap-{operation_id}")
+
+        assert ok is False
+        assert details["verify_state"] == "REJECTED"
+        assert "unsupported snapshot path_format" in message.lower()
+
+
+def test_m6_path_format_schema_is_owned_by_version_json():
+    """The versioned path-format identifier must have one canonical SSOT owner."""
+    version_data = json.loads((REPO_ROOT / "version.json").read_text(encoding="utf-8"))
+    canonical = version_data.get("snapshot_path_format")
+    assert isinstance(canonical, str) and canonical
+
+    for relative_path in (
+        "src/aot_backup/providers/native.py",
+        "src/aot_backup/verify.py",
+    ):
+        source = (REPO_ROOT / relative_path).read_text(encoding="utf-8")
+        assert canonical not in source, f"{relative_path} must consume snapshot_path_format through version.py SSOT"
