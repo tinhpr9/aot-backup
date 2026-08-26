@@ -1,11 +1,22 @@
 """Concurrency controls, operation ID validation, and local journal management."""
 import json
+import os
 import re
 from pathlib import Path
 from typing import Any, Dict, Optional
 from aot_backup.errors import ConcurrencyError, InvalidInputError, ReasonCode
 
 _OP_ID_REGEX = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+_ANDROID_JOURNAL_DIR = Path("/data/local/tmp/aot_backup_journal")
+_LINUX_FALLBACK_JOURNAL_DIR = Path("/tmp/aot_backup_journal")
+
+
+def _default_journal_dir() -> Path:
+    """Choose a device-local journal that stays outside live Termux on Android/PRoot."""
+    if os.environ.get("ANDROID_ROOT") or Path("/system/bin/pm").exists():
+        return _ANDROID_JOURNAL_DIR
+    return _LINUX_FALLBACK_JOURNAL_DIR
+
 
 def validate_operation_id(op_id: Any) -> bool:
     """Check if operation_id is non-empty, string, and matches allowed regex pattern."""
@@ -22,10 +33,7 @@ class OperationConflictError(ConcurrencyError):
 class OperationManager:
     """Manages device-local single-flight locking and operation lifecycle records."""
     def __init__(self, journal_dir: Optional[Path] = None):
-        if journal_dir is None:
-            self.journal_dir = Path("/tmp/aot_backup_journal")
-        else:
-            self.journal_dir = Path(journal_dir)
+        self.journal_dir = _default_journal_dir() if journal_dir is None else Path(journal_dir)
         self.journal_dir.mkdir(parents=True, exist_ok=True)
         self.active_lock_file = self.journal_dir / "active_operation.lock"
 
