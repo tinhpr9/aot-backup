@@ -18,6 +18,7 @@ from aot_backup.providers.neo import (
     RootUnavailableError,
 )
 from aot_backup.sanitizer import sanitize_string
+from aot_backup.version import get_snapshot_path_format
 
 DEFAULT_DATA_ROOTS = [
     Path("/data/data"),
@@ -427,7 +428,7 @@ class NativeTarProvider:
             "provider": "aot_native",
             "archive_backend": "pax_tar",
             "archive_format": "tar.gz (POSIX PAX)",
-            "path_format": "snapshot_relative_v1",
+            "path_format": get_snapshot_path_format(),
             "capabilities": {
                 "install_payload": install_capability,
             },
