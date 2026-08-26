@@ -10,6 +10,7 @@ from aot_backup.apk import extract_cert_from_apk, parse_package_name_from_apk
 from aot_backup.errors import AotBackupError, ReasonCode
 from aot_backup.providers.neo import _PACKAGE_NAME_REGEX
 from aot_backup.sanitizer import sanitize_string
+from aot_backup.version import get_snapshot_path_format
 
 DEFAULT_STORAGE_ROOT = Path("/sdcard/aot_backup/archives")
 _SNAPSHOT_ID_REGEX = re.compile(r"^[a-zA-Z0-9._-]{1,128}$")
@@ -159,8 +160,11 @@ class SnapshotVerifier:
             return False, msg, {"verify_state": "REJECTED", "error": msg}
 
         path_format = manifest_data.get("path_format")
-        if path_format not in {None, "snapshot_relative_v1"}:
-            msg = f"Unsupported snapshot path_format: '{path_format}'"
+        canonical_path_format = get_snapshot_path_format()
+        if path_format is not None and (
+            not isinstance(path_format, str) or path_format != canonical_path_format
+        ):
+            msg = f"Unsupported snapshot path_format: '{sanitize_string(str(path_format))}'"
             return False, msg, {"verify_state": "REJECTED", "error": msg}
 
         packages = manifest_data.get("packages")
@@ -201,7 +205,7 @@ class SnapshotVerifier:
                 return False, msg, {"verify_state": "REJECTED", "error": msg}
 
             archive_path = Path(declared_file)
-            if path_format == "snapshot_relative_v1" and archive_path.is_absolute():
+            if path_format == canonical_path_format and archive_path.is_absolute():
                 msg = f"Portable snapshot requires relative archive path for '{pkg}': {declared_file}"
                 return False, msg, {"verify_state": "REJECTED", "error": msg}
             if not archive_path.is_absolute():
