@@ -1,0 +1,233 @@
+"""Snapshot and archive verification engine for aot-backup (M2)."""
+import hashlib
+import json
+import re
+import tarfile
+from pathlib import Path
+from typing import Any
+
+from aot_backup.errors import AotBackupError, ReasonCode
+from aot_backup.providers.neo import _PACKAGE_NAME_REGEX
+from aot_backup.sanitizer import sanitize_string
+
+DEFAULT_STORAGE_ROOT = Path("/sdcard/aot_backup/archives")
+_SNAPSHOT_ID_REGEX = re.compile(r"^[a-zA-Z0-9._-]{1,128}$")
+
+
+class VerifyExecutionError(AotBackupError):
+    """Raised when snapshot verification fails."""
+    def __init__(self, message: str, details: dict[str, Any] | None = None):
+        super().__init__(message, reason=ReasonCode.VERIFY_FAILED, state="FAILED", details=details)
+
+
+class SnapshotVerifier:
+    """Rigorous pre-restore and snapshot verification engine with security defenses."""
+
+    def __init__(self, storage_root: Path | None = None):
+        self.storage_root = storage_root or DEFAULT_STORAGE_ROOT
+
+    def resolve_snapshot_dir(self, snapshot_id: str) -> tuple[bool, str, Path | None]:
+        """Validate snapshot_id syntax and resolve snapshot directory within storage root."""
+        if not snapshot_id or not _SNAPSHOT_ID_REGEX.match(snapshot_id):
+            return False, f"Invalid snapshot_id syntax: '{snapshot_id}'", None
+
+        # Check direct path or stripped 'snap-' prefix
+        candidates = [
+            self.storage_root / snapshot_id,
+        ]
+        if snapshot_id.startswith("snap-"):
+            candidates.append(self.storage_root / snapshot_id[5:])
+
+        storage_root_resolved = self.storage_root.resolve()
+        for cand in candidates:
+            try:
+                cand_resolved = cand.resolve()
+                if not cand_resolved.is_relative_to(storage_root_resolved):
+                    return False, f"Snapshot directory escapes storage root: '{snapshot_id}'", None
+                if cand.is_dir():
+                    return True, "Snapshot directory resolved", cand
+            except Exception as e:
+                return False, f"Error resolving snapshot path: {sanitize_string(str(e))}", None
+
+        return False, f"Snapshot directory not found for ID '{snapshot_id}'", None
+
+    def verify_tar_member_security(self, package_name: str, member: tarfile.TarInfo, seen_members: set[str]) -> tuple[bool, str]:
+        """Validate security constraints on a single tar archive member (Anti-Traversal & Anti-Escape)."""
+        name = member.name
+        # 1. Absolute Path Defense
+        if name.startswith("/") or name.startswith("\\") or (len(name) > 1 and name[1] == ":"):
+            return False, f"Archive member contains forbidden absolute path: '{name}'"
+
+        # 2. Dot-Dot Traversal Defense
+        parts = Path(name).parts
+        if ".." in parts or "." in parts:
+            # Note: Path('.').parts contains '.', but inside relative paths '.' or '..' must be checked
+            clean_parts = [p for p in parts if p != "."]
+            if ".." in clean_parts:
+                return False, f"Archive member contains forbidden directory traversal component: '{name}'"
+
+        # 3. Package Sandbox Isolation Defense
+        if not (name == package_name or name.startswith(f"{package_name}/")):
+            return False, f"Archive member '{name}' does not belong to package sandbox '{package_name}'"
+
+        # 4. Special File Types Defense
+        if member.isdev() or member.isfifo() or member.ischr() or member.isblk():
+            return False, f"Archive member contains forbidden special device or FIFO: '{name}'"
+
+        # 5. Symlink Escape Defense
+        if member.issym():
+            target = member.linkname
+            if target.startswith("/") or target.startswith("\\"):
+                return False, f"Symlink member '{name}' points to forbidden absolute target: '{target}'"
+            target_parts = [p for p in Path(target).parts if p != "."]
+            if ".." in target_parts:
+                return False, f"Symlink member '{name}' contains '..' directory traversal in link target: '{target}'"
+
+        # 6. Hardlink Escape Defense
+        if member.islnk():
+            link_target = member.linkname
+            if link_target not in seen_members:
+                return False, f"Hardlink member '{name}' points to unknown or unvalidated target: '{link_target}'"
+
+        return True, "Member valid"
+
+    def verify_package_archive(self, package_name: str, archive_path: Path, expected_sha256: str) -> tuple[bool, str, int]:
+        """Verify an archive file's presence, SHA-256 checksum, and structural integrity."""
+        if not archive_path.is_file():
+            return False, f"Archive file not found: {archive_path}", 0
+
+        # 1. Checksum Verification
+        sha256_hash = hashlib.sha256()
+        try:
+            with open(archive_path, "rb") as f:
+                while chunk := f.read(65536):
+                    sha256_hash.update(chunk)
+            actual_digest = sha256_hash.hexdigest()
+            if actual_digest != expected_sha256:
+                return False, f"SHA-256 mismatch for '{package_name}': expected {expected_sha256}, got {actual_digest}", 0
+        except Exception as e:
+            return False, f"Error computing SHA-256 for '{package_name}': {sanitize_string(str(e))}", 0
+
+        # 2. Structural & Security Member Verification
+        file_count = 0
+        seen_members: set[str] = set()
+        try:
+            with tarfile.open(str(archive_path), mode="r:gz") as tar:
+                for member in tar.getmembers():
+                    if member.size < 0:
+                        return False, f"Corrupted member size for '{member.name}'", 0
+                    is_safe, sec_msg = self.verify_tar_member_security(package_name, member, seen_members)
+                    if not is_safe:
+                        return False, f"Security verification failed for '{package_name}': {sec_msg}", 0
+                    seen_members.add(member.name)
+                    file_count += 1
+            return True, "Archive verified", file_count
+        except Exception as e:
+            return False, f"Archive corruption or reading error for '{package_name}': {sanitize_string(str(e))}", 0
+
+    def verify_snapshot(self, snapshot_id: str) -> tuple[bool, str, dict[str, Any]]:
+        """Perform end-to-end cryptographic, structural, and security verification of a snapshot."""
+        # 1. Resolve Snapshot Directory
+        is_resolved, res_msg, snapshot_dir = self.resolve_snapshot_dir(snapshot_id)
+        if not is_resolved or not snapshot_dir:
+            return False, res_msg, {"verify_state": "REJECTED", "error": res_msg}
+
+        # 2. Manifest Verification
+        manifest_file = snapshot_dir / "manifest.json"
+        if not manifest_file.is_file():
+            msg = f"Snapshot manifest not found at {manifest_file}"
+            return False, msg, {"verify_state": "REJECTED", "error": msg}
+
+        try:
+            manifest_data = json.loads(manifest_file.read_text(encoding="utf-8"))
+        except Exception as json_err:
+            msg = f"Invalid JSON manifest: {sanitize_string(str(json_err))}"
+            return False, msg, {"verify_state": "REJECTED", "error": msg}
+
+        # Validate manifest fields
+        manifest_snap_id = manifest_data.get("snapshot_id")
+        manifest_op_id = manifest_data.get("operation_id")
+        if manifest_snap_id != snapshot_id and f"snap-{manifest_op_id}" != snapshot_id and manifest_op_id != snapshot_id:
+            msg = f"Manifest snapshot_id '{manifest_snap_id}' does not match requested '{snapshot_id}'"
+            return False, msg, {"verify_state": "REJECTED", "error": msg}
+
+        provider = manifest_data.get("provider", "aot_native")
+        backend = manifest_data.get("archive_backend", "pax_tar")
+        if provider not in {"aot_native", "neo"}:
+            msg = f"Unsupported provider in manifest: '{provider}'"
+            return False, msg, {"verify_state": "REJECTED", "error": msg}
+
+        packages = manifest_data.get("packages")
+        if not packages or not isinstance(packages, list):
+            msg = "Manifest missing valid packages list"
+            return False, msg, {"verify_state": "REJECTED", "error": msg}
+
+        for pkg in packages:
+            if not isinstance(pkg, str) or not _PACKAGE_NAME_REGEX.match(pkg):
+                msg = f"Invalid package name in manifest: '{pkg}'"
+                return False, msg, {"verify_state": "REJECTED", "error": msg}
+
+        archives = manifest_data.get("archives", {})
+        if not isinstance(archives, dict):
+            msg = "Manifest missing valid archives mapping"
+            return False, msg, {"verify_state": "REJECTED", "error": msg}
+
+        snapshot_dir_resolved = snapshot_dir.resolve()
+
+        # 3. Verify Every Package Archive
+        verified_packages: list[str] = []
+        total_files = 0
+        total_bytes = 0
+
+        for pkg in packages:
+            if pkg not in archives:
+                msg = f"Package '{pkg}' declared in packages but missing from archives manifest"
+                return False, msg, {"verify_state": "REJECTED", "error": msg}
+
+            pkg_entry = archives[pkg]
+            if not isinstance(pkg_entry, dict) or "sha256" not in pkg_entry:
+                msg = f"Invalid archive metadata entry for package '{pkg}'"
+                return False, msg, {"verify_state": "REJECTED", "error": msg}
+
+            declared_file = pkg_entry.get("file")
+            if not declared_file:
+                msg = f"Missing archive file path for package '{pkg}'"
+                return False, msg, {"verify_state": "REJECTED", "error": msg}
+
+            archive_path = Path(declared_file)
+            if not archive_path.is_absolute():
+                archive_path = snapshot_dir / archive_path
+
+            # Strict path confinement: archive must reside inside snapshot_dir
+            try:
+                archive_path_resolved = archive_path.resolve()
+                if not archive_path_resolved.is_relative_to(snapshot_dir_resolved):
+                    msg = f"Archive path for '{pkg}' escapes snapshot directory: {declared_file}"
+                    return False, msg, {"verify_state": "REJECTED", "error": msg}
+            except Exception as e:
+                msg = f"Error resolving archive path for '{pkg}': {sanitize_string(str(e))}"
+                return False, msg, {"verify_state": "REJECTED", "error": msg}
+
+            is_pkg_valid, pkg_msg, count = self.verify_package_archive(
+                pkg,
+                archive_path,
+                expected_sha256=pkg_entry["sha256"],
+            )
+            if not is_pkg_valid:
+                return False, pkg_msg, {"verify_state": "REJECTED", "error": pkg_msg, "failing_package": pkg}
+
+            verified_packages.append(pkg)
+            total_files += count
+            total_bytes += archive_path.stat().st_size
+
+        return True, "Snapshot cryptographically, structurally, and securely verified", {
+            "verify_state": "VERIFIED",
+            "snapshot_id": snapshot_id,
+            "provider": provider,
+            "archive_backend": backend,
+            "app_count": len(packages),
+            "packages_verified": verified_packages,
+            "total_files": total_files,
+            "total_bytes": total_bytes,
+            "manifest_path": str(manifest_file),
+        }

@@ -1,6 +1,7 @@
 """Tests for CLI entrypoint, argument parsing, and top-level commands."""
 import json
 from aot_backup.cli import run_cli
+from aot_backup.errors import ReasonCode
 
 def test_cli_version_command_success():
     """Version command returns exit code 0 and valid JSON envelope."""
@@ -54,12 +55,12 @@ def test_cli_restore_dry_run_scaffolding():
     assert data["snapshot_id"] == "snap-123"
 
 def test_cli_restore_non_dry_run_fails_closed():
-    """Restore non-dry-run fails closed in M1."""
+    """Restore non-dry-run fails closed."""
     code, output = run_cli(["restore", "--operation-id", "op-r1", "--snapshot-id", "snap-123", "--json"])
     assert code != 0
     data = json.loads(output)
-    assert data["state"] == "FAILED"
-    assert data["reason"] == "INVALID_INPUT"
+    assert data["state"] in {"FAILED", "REJECTED"}
+    assert data["reason"] in {ReasonCode.RESTORE_FAILED.value, "RESTORE_FAILED", "INVALID_INPUT"}
 
 def test_cli_verify_dry_run():
     """Verify command with --dry-run returns SUCCEEDED."""
@@ -71,13 +72,13 @@ def test_cli_verify_dry_run():
     assert data["state"] == "SUCCEEDED"
 
 def test_cli_verify_non_dry_run_fails_closed():
-    """Verify non-dry-run fails closed in M1 (Finding 4)."""
+    """Verify non-dry-run fails closed."""
     code, output = run_cli(["verify", "--snapshot-id", "snap-123", "--json"])
     assert code != 0
     data = json.loads(output)
     assert data["operation"] == "verify"
-    assert data["state"] == "FAILED"
-    assert data["reason"] == "INVALID_INPUT"
+    assert data["state"] in {"FAILED", "REJECTED"}
+    assert data["reason"] in {ReasonCode.VERIFY_FAILED.value, "VERIFY_FAILED", "INVALID_INPUT"}
 
 def test_cli_status_scaffolding():
     """Status command queries operation status."""

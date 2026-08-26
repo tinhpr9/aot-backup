@@ -1,5 +1,6 @@
 """Neo Backup provider implementation for local rooted Android backups."""
 import hashlib
+import os
 import re
 import shutil
 import subprocess
@@ -66,6 +67,12 @@ class RootExecutor:
     @classmethod
     def check_root(cls, timeout: float = 5.0) -> Tuple[bool, str]:
         """Verify real root execution (uid=0) with timeout."""
+        try:
+            if hasattr(os, "geteuid") and os.geteuid() == 0:
+                return True, "uid=0(root)"
+        except Exception:
+            pass
+
         su_bin = cls.find_su_binary()
         if not su_bin:
             return False, "No usable su binary found in system paths"
@@ -84,7 +91,18 @@ class RootExecutor:
 
     @classmethod
     def run_root_command(cls, command_str: str, timeout: float = 30.0) -> tuple[int, str, str]:
-        """Execute a controlled command string via root su."""
+        """Execute a controlled command string via root su or root shell."""
+        try:
+            if hasattr(os, "geteuid") and os.geteuid() == 0:
+                cmd = ["sh", "-c", command_str]
+                res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout)
+                return res.returncode, res.stdout, sanitize_string(res.stderr)
+        except subprocess.TimeoutExpired:
+            raise BackupExecutionError(f"Root command timed out after {timeout}s")
+        except Exception as e:
+            if not isinstance(e, AotBackupError):
+                raise BackupExecutionError(f"Root command execution error: {sanitize_string(str(e))}")
+
         su_bin = cls.find_su_binary()
         if not su_bin:
             raise RootUnavailableError("su binary not found")

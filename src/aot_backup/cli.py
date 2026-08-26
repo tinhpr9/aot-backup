@@ -253,6 +253,17 @@ def run_cli(args: list[str] | None = None) -> tuple[int, str]:
             )
             return 1, to_json(envelope)
 
+        if not parsed.snapshot_id:
+            envelope = build_envelope(
+                operation="restore",
+                operation_id=op_id,
+                state="REJECTED",
+                reason=ReasonCode.INVALID_INPUT.value,
+                snapshot_id=None,
+                details={"error": "Missing required --snapshot-id argument"},
+            )
+            return 1, to_json(envelope)
+
         if parsed.dry_run:
             envelope = build_envelope(
                 operation="restore",
@@ -262,21 +273,80 @@ def run_cli(args: list[str] | None = None) -> tuple[int, str]:
                 snapshot_id=parsed.snapshot_id,
                 details={
                     "dry_run": True,
-                    "milestone": "M1",
+                    "snapshot_id": parsed.snapshot_id,
+                    "milestone": "M2",
                 },
             )
             return 0, to_json(envelope)
 
-        # Real restore is out of scope in M1 -> fail closed
-        envelope = build_envelope(
-            operation="restore",
-            operation_id=op_id,
-            state="FAILED",
-            reason=ReasonCode.INVALID_INPUT.value,
-            snapshot_id=parsed.snapshot_id,
-            details={"error": "Real restore is not implemented in M1 (local backup milestone)"},
-        )
-        return 1, to_json(envelope)
+        manager = OperationManager()
+        try:
+            manager.start_operation(op_id, "restore")
+        except AotBackupError as ce:
+            envelope = build_envelope(
+                operation="restore",
+                operation_id=op_id,
+                state=ce.state,
+                reason=ce.reason.value,
+                snapshot_id=parsed.snapshot_id,
+                details=ce.details,
+            )
+            return 1, to_json(envelope)
+
+        from aot_backup.restore import SafeRestoreEngine
+        engine = SafeRestoreEngine()
+        try:
+            restore_result = engine.execute_restore(
+                operation_id=op_id,
+                snapshot_id=parsed.snapshot_id,
+            )
+            manager.finish_operation(
+                op_id,
+                state="SUCCEEDED",
+                reason=ReasonCode.SUCCESS.value,
+                details=restore_result,
+            )
+            envelope = build_envelope(
+                operation="restore",
+                operation_id=op_id,
+                state="SUCCEEDED",
+                reason=ReasonCode.SUCCESS.value,
+                snapshot_id=parsed.snapshot_id,
+                details=restore_result,
+            )
+            return 0, to_json(envelope)
+        except AotBackupError as re:
+            manager.finish_operation(
+                op_id,
+                state=re.state,
+                reason=re.reason.value,
+                details=re.details,
+            )
+            envelope = build_envelope(
+                operation="restore",
+                operation_id=op_id,
+                state=re.state,
+                reason=re.reason.value,
+                snapshot_id=parsed.snapshot_id,
+                details=re.details,
+            )
+            return 1, to_json(envelope)
+        except Exception as unhandled:
+            manager.finish_operation(
+                op_id,
+                state="FAILED",
+                reason=ReasonCode.INTERNAL_ERROR.value,
+                details={"error": str(unhandled)},
+            )
+            envelope = build_envelope(
+                operation="restore",
+                operation_id=op_id,
+                state="FAILED",
+                reason=ReasonCode.INTERNAL_ERROR.value,
+                snapshot_id=parsed.snapshot_id,
+                details={"error": str(unhandled)},
+            )
+            return 1, to_json(envelope)
 
     elif command == "verify":
         if not parsed.snapshot_id:
@@ -297,20 +367,33 @@ def run_cli(args: list[str] | None = None) -> tuple[int, str]:
                 state="SUCCEEDED",
                 reason=ReasonCode.SUCCESS.value,
                 snapshot_id=parsed.snapshot_id,
-                details={"dry_run": True, "milestone": "M1"},
+                details={"dry_run": True, "milestone": "M2"},
             )
             return 0, to_json(envelope)
 
-        # Non-dry-run verify in M1 fails closed (no false success)
+        from aot_backup.verify import SnapshotVerifier
+        verifier = SnapshotVerifier()
+        is_valid, v_msg, v_details = verifier.verify_snapshot(parsed.snapshot_id)
+        if not is_valid:
+            envelope = build_envelope(
+                operation="verify",
+                operation_id="op-verify",
+                state="FAILED",
+                reason=ReasonCode.VERIFY_FAILED.value,
+                snapshot_id=parsed.snapshot_id,
+                details=v_details,
+            )
+            return 1, to_json(envelope)
+
         envelope = build_envelope(
             operation="verify",
             operation_id="op-verify",
-            state="FAILED",
-            reason=ReasonCode.INVALID_INPUT.value,
+            state="SUCCEEDED",
+            reason=ReasonCode.SUCCESS.value,
             snapshot_id=parsed.snapshot_id,
-            details={"error": "Real snapshot verification is not implemented in M1"},
+            details=v_details,
         )
-        return 1, to_json(envelope)
+        return 0, to_json(envelope)
 
     elif command == "status":
         op_id = parsed.operation_id
