@@ -57,12 +57,17 @@ def test_failed_install_with_unprovable_package_state_requires_recovery(tmp_path
     root = MagicMock()
     root.check_root.return_value = (True, "uid=0")
     commands: list[str] = []
+    presence_probes = 0
 
     def run(cmd, *args, **kwargs):
+        nonlocal presence_probes
         commands.append(cmd)
         if "test -e" in cmd:
             return (0, "0\n", "")
-        if "/system/bin/pm list packages" in cmd:
+        if cmd.startswith("/system/bin/pm path "):
+            presence_probes += 1
+            if presence_probes == 1:
+                return (1, "", "package not found")
             return (1, "", "package manager unavailable")
         if "/system/bin/pm uninstall" in cmd:
             return (0, "Success\n", "")
@@ -75,11 +80,6 @@ def test_failed_install_with_unprovable_package_state_requires_recovery(tmp_path
         data_roots=[tmp_path / "data"],
     )
 
-    discovery = [
-        (False, "absent", {}),
-        TimeoutError("package manager probe timed out after install attempt"),
-    ]
-
     with patch.object(
         engine.verifier,
         "verify_snapshot",
@@ -87,7 +87,7 @@ def test_failed_install_with_unprovable_package_state_requires_recovery(tmp_path
     ), patch.object(
         engine.apk_manager,
         "discover_package_apks",
-        side_effect=discovery,
+        return_value=(False, "absent", {}),
     ), patch.object(
         engine.apk_manager,
         "install_package",
@@ -148,7 +148,7 @@ def test_initial_package_discovery_failure_aborts_before_install_mutation(tmp_pa
             )
 
     install_mock.assert_not_called()
-    assert "discover" in str(exc.value).lower() or "package state" in str(exc.value).lower()
+    assert "prove package state" in str(exc.value).lower() or "package discovery" in str(exc.value).lower()
 
 
 def test_rollback_uninstall_with_unprovable_post_state_requires_recovery(tmp_path):
@@ -166,10 +166,12 @@ def test_rollback_uninstall_with_unprovable_post_state_requires_recovery(tmp_pat
         commands.append(cmd)
         if "test -e" in cmd:
             return (0, "0\n", "")
-        if "/system/bin/pm list packages" in cmd:
+        if cmd.startswith("/system/bin/pm path "):
             presence_probes += 1
             if presence_probes == 1:
-                return (0, f"package:{pkg}\n", "")
+                return (1, "", "package not found")
+            if presence_probes == 2:
+                return (0, f"package:/data/app/{pkg}/base.apk\n", "")
             return (1, "", "package manager unavailable after uninstall")
         if "/system/bin/pm uninstall" in cmd:
             return (0, "Success\n", "")
@@ -184,11 +186,6 @@ def test_rollback_uninstall_with_unprovable_post_state_requires_recovery(tmp_pat
         data_roots=[tmp_path / "data"],
     )
 
-    discovery = [
-        (False, "absent", {}),
-        (False, "PackageManager unavailable but reported as absent", {}),
-    ]
-
     with patch.object(
         engine.verifier,
         "verify_snapshot",
@@ -196,7 +193,7 @@ def test_rollback_uninstall_with_unprovable_post_state_requires_recovery(tmp_pat
     ), patch.object(
         engine.apk_manager,
         "discover_package_apks",
-        side_effect=discovery,
+        return_value=(False, "absent", {}),
     ), patch.object(
         engine.apk_manager,
         "install_package",
