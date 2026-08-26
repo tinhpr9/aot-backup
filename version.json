@@ -2,5 +2,6 @@
   "name": "aot-backup",
   "version": "0.1.0",
   "schema_version": 1,
+  "snapshot_path_format": "snapshot_relative_v1",
   "description": "Standalone Android backup and restore engine"
 }
