@@ -72,20 +72,66 @@ class NativeTarProvider:
         self.apk_manager = PackageApkManager(root_executor=self.root_executor)
 
     def resolve_package_data_dir(self, package_name: str) -> Path | None:
-        """Find the root data directory for a given package across known Android mount roots."""
+        """Find the root data directory for a package and surface root-probe failures."""
         if not _PACKAGE_NAME_REGEX.match(package_name):
             return None
+
         for root in self.data_roots:
             candidate = root / package_name
             try:
                 if candidate.exists() and (candidate.is_dir() or candidate.is_symlink()):
                     return candidate
             except PermissionError:
-                # If in-process permission is denied, check via root authority safely quoted
-                quoted_cand = shlex.quote(str(candidate))
-                code, out, _ = self.root_executor.run_root_command(f"test -d {quoted_cand} && echo 1 || echo 0")
-                if code == 0 and out.strip() == "1":
-                    return candidate
+                pass
+
+            quoted_cand = shlex.quote(str(candidate))
+            try:
+                res = self.root_executor.run_root_command(
+                    f"test -d {quoted_cand} && echo 1 || echo 0"
+                )
+            except Exception as exc:
+                raise BackupExecutionError(
+                    f"Root package-data discovery failed for '{package_name}': {sanitize_string(str(exc))}",
+                    details={
+                        "package": package_name,
+                        "candidate": str(candidate),
+                        "error": sanitize_string(str(exc)),
+                        "reason": "root_discovery_failed",
+                    },
+                ) from exc
+
+            if not isinstance(res, (tuple, list)) or len(res) < 2:
+                continue
+
+            code = res[0]
+            out = str(res[1]).strip()
+            stderr = str(res[2]) if len(res) >= 3 else ""
+            if code != 0:
+                raise BackupExecutionError(
+                    f"Root package-data discovery command failed for '{package_name}': {sanitize_string(stderr)}",
+                    details={
+                        "package": package_name,
+                        "candidate": str(candidate),
+                        "exit_code": code,
+                        "error": sanitize_string(stderr),
+                        "reason": "root_discovery_failed",
+                    },
+                )
+            if out == "1":
+                return candidate
+            if out == "0":
+                continue
+
+            raise BackupExecutionError(
+                f"Root package-data discovery returned an invalid result for '{package_name}': {sanitize_string(out)}",
+                details={
+                    "package": package_name,
+                    "candidate": str(candidate),
+                    "output": sanitize_string(out),
+                    "reason": "root_discovery_invalid_result",
+                },
+            )
+
         return None
 
     def _archive_via_root_worker(
@@ -93,6 +139,7 @@ class NativeTarProvider:
         package_name: str,
         source_dir: Path,
         destination_archive: Path,
+        timeout: float = 600.0,
     ) -> tuple[str, int, int]:
         """Execute PAX archive creation under root authority via RootExecutor."""
         if not _PACKAGE_NAME_REGEX.match(package_name):
@@ -112,7 +159,7 @@ class NativeTarProvider:
             f"{shlex.quote(str(tmp_archive))}"
         )
 
-        code, stdout, stderr = self.root_executor.run_root_command(cmd)
+        code, stdout, stderr = self.root_executor.run_root_command(cmd, timeout=timeout)
         if code != 0 or not stdout.strip():
             if tmp_archive.exists():
                 try:
@@ -141,8 +188,20 @@ class NativeTarProvider:
         package_name: str,
         source_dir: Path,
         destination_archive: Path,
+        timeout: float = 600.0,
     ) -> tuple[str, int, int]:
         """Archive package data using standard POSIX.1-2001 (PAX) format with SHA-256 checksum."""
+        can_read_inprocess = False
+        try:
+            if source_dir.is_dir():
+                os.listdir(str(source_dir))
+                can_read_inprocess = True
+        except (PermissionError, FileNotFoundError, OSError):
+            can_read_inprocess = False
+
+        if not can_read_inprocess:
+            return self._archive_via_root_worker(package_name, source_dir, destination_archive, timeout=timeout)
+
         tmp_archive = destination_archive.with_suffix(".tmp")
         tmp_archive.parent.mkdir(parents=True, exist_ok=True)
 
@@ -151,7 +210,6 @@ class NativeTarProvider:
 
         try:
             with tarfile.open(str(tmp_archive), mode="w:gz", format=tarfile.PAX_FORMAT) as tar:
-                # Add data directory recursively with PAX format
                 for root, dirs, files in os.walk(str(source_dir), followlinks=False):
                     for name in dirs + files:
                         full_path = os.path.join(root, name)
@@ -159,29 +217,25 @@ class NativeTarProvider:
                         try:
                             tar.add(full_path, arcname=rel_path, recursive=False)
                             file_count += 1
-                        except Exception as add_err:
-                            if isinstance(add_err, PermissionError):
-                                return self._archive_via_root_worker(package_name, source_dir, destination_archive)
-                            # Log and propagate error
-                            raise BackupExecutionError(
-                                f"Failed to archive path '{full_path}' in package '{package_name}': {sanitize_string(str(add_err))}",
-                                details={"package": package_name, "path": full_path},
-                            ) from add_err
+                        except PermissionError:
+                            return self._archive_via_root_worker(
+                                package_name, source_dir, destination_archive, timeout=timeout
+                            )
 
-            # Compute SHA-256 of the generated compressed archive
+            if file_count == 0:
+                return self._archive_via_root_worker(package_name, source_dir, destination_archive, timeout=timeout)
+
             with open(tmp_archive, "rb") as f:
                 while chunk := f.read(65536):
                     sha256_hash.update(chunk)
 
             digest = sha256_hash.hexdigest()
             size_bytes = tmp_archive.stat().st_size
-
-            # Atomic rename from tmp to final archive
             tmp_archive.replace(destination_archive)
             return digest, size_bytes, file_count
 
         except PermissionError:
-            return self._archive_via_root_worker(package_name, source_dir, destination_archive)
+            return self._archive_via_root_worker(package_name, source_dir, destination_archive, timeout=timeout)
         except Exception as e:
             if tmp_archive.exists():
                 try:
@@ -200,7 +254,6 @@ class NativeTarProvider:
         if not archive_path.is_file():
             return False, f"Archive file not found: {archive_path}"
 
-        # 1. SHA-256 Checksum Verification
         sha256_hash = hashlib.sha256()
         try:
             with open(archive_path, "rb") as f:
@@ -212,10 +265,8 @@ class NativeTarProvider:
         except Exception as e:
             return False, f"Error reading archive for checksum: {sanitize_string(str(e))}"
 
-        # 2. Structural Tar/Gzip Integrity Check
         try:
             with tarfile.open(str(archive_path), mode="r:gz") as tar:
-                # Read all members to verify EOF and header integrity
                 for member in tar.getmembers():
                     if member.size < 0:
                         return False, f"Corrupted member with negative size: {member.name}"
@@ -228,14 +279,20 @@ class NativeTarProvider:
         operation_id: str,
         packages: list[str],
         profile_path: Path,
-        activity_timeout: float = 60.0,
+        activity_timeout: float = 600.0,
         max_total_timeout: float = 1800.0,
     ) -> dict[str, Any]:
         """Execute non-dry-run backup of all selected packages via Native PAX Archive Engine."""
-        # 1. Root Gate
         has_root, root_msg = self.root_executor.check_root()
         if not has_root:
             raise RootUnavailableError(f"Root check failed: {root_msg}", details={"root_check": root_msg})
+
+        existing_manifest = self.storage_root / operation_id / "manifest.json"
+        if existing_manifest.is_file():
+            raise BackupExecutionError(
+                f"Operation ID '{operation_id}' has already produced a finalized immutable snapshot and cannot be overwritten.",
+                details={"operation_id": operation_id, "manifest": str(existing_manifest), "reason": "snapshot_immutable"},
+            )
 
         op_storage = self.storage_root / operation_id
         op_storage.mkdir(parents=True, exist_ok=True)
@@ -247,11 +304,9 @@ class NativeTarProvider:
         proven_packages: set[str] = set()
         missing_packages: list[str] = []
         package_archives: dict[str, Any] = {}
-
         now_ts = int(time.time())
 
         for pkg in packages:
-            # Check timeouts
             current_time = time.time()
             if current_time > deadline:
                 raise BackupExecutionError(
@@ -274,6 +329,20 @@ class NativeTarProvider:
                     },
                 )
 
+            if pkg != "com.termux":
+                c_stop, _, e_stop = self.root_executor.run_root_command(
+                    f"/system/bin/am force-stop {shlex.quote(pkg)}"
+                )
+                if c_stop != 0:
+                    raise BackupExecutionError(
+                        f"Failed to quiesce package '{pkg}' before backup: {sanitize_string(e_stop)}",
+                        details={
+                            "package": pkg,
+                            "error": sanitize_string(e_stop),
+                            "reason": "quiescence_failed",
+                        },
+                    )
+
             pkg_data_dir = self.resolve_package_data_dir(pkg)
             if not pkg_data_dir:
                 missing_packages.append(pkg)
@@ -282,9 +351,10 @@ class NativeTarProvider:
             archive_name = f"{pkg}_{now_ts}.tar.gz"
             dest_archive = op_storage / archive_name
 
-            digest, size_bytes, file_count = self.archive_package_pax(pkg, pkg_data_dir, dest_archive)
+            digest, size_bytes, file_count = self.archive_package_pax(
+                pkg, pkg_data_dir, dest_archive, timeout=activity_timeout
+            )
 
-            # Verify immediately after creation
             is_valid, v_msg = self.verify_archive(dest_archive, digest)
             if not is_valid:
                 raise BackupExecutionError(
@@ -292,7 +362,6 @@ class NativeTarProvider:
                     details={"package": pkg, "verification_error": v_msg},
                 )
 
-            # Capture APK and Split-APKs
             apk_payload = None
             try:
                 apk_payload = self.apk_manager.capture_package_apks(pkg, op_storage / "apks")
@@ -313,7 +382,6 @@ class NativeTarProvider:
             proven_packages.add(pkg)
             last_activity_time = time.time()
 
-        # 2. Strict All-or-Nothing Completion Proof
         if len(proven_packages) != len(packages) or missing_packages:
             all_missing = [p for p in packages if p not in proven_packages]
             raise BackupExecutionError(
@@ -328,14 +396,12 @@ class NativeTarProvider:
                 },
             )
 
-        # Determine snapshot install capability
         all_apks_complete = all(
             package_archives[p].get("apk_payload", {}).get("has_apk") is True
             for p in proven_packages
         )
         install_capability = "COMPLETE" if all_apks_complete else "DATA_ONLY"
 
-        # 3. Write Snapshot Manifest
         manifest_data = {
             "schema_version": 1,
             "snapshot_id": f"snap-{operation_id}",
