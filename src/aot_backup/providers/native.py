@@ -402,6 +402,24 @@ class NativeTarProvider:
         )
         install_capability = "COMPLETE" if all_apks_complete else "DATA_ONLY"
 
+        manifest_archives: dict[str, Any] = {}
+        for pkg in sorted(packages):
+            manifest_entry = dict(package_archives[pkg])
+            archive_path = Path(str(manifest_entry["file"]))
+            try:
+                manifest_entry["file"] = archive_path.relative_to(op_storage).as_posix()
+            except ValueError as exc:
+                raise BackupExecutionError(
+                    f"Snapshot archive path for '{pkg}' is outside its snapshot directory",
+                    details={
+                        "package": pkg,
+                        "archive_path": str(archive_path),
+                        "snapshot_dir": str(op_storage),
+                        "reason": "snapshot_path_not_portable",
+                    },
+                ) from exc
+            manifest_archives[pkg] = manifest_entry
+
         manifest_data = {
             "schema_version": 1,
             "snapshot_id": f"snap-{operation_id}",
@@ -409,6 +427,7 @@ class NativeTarProvider:
             "provider": "aot_native",
             "archive_backend": "pax_tar",
             "archive_format": "tar.gz (POSIX PAX)",
+            "path_format": "snapshot_relative_v1",
             "capabilities": {
                 "install_payload": install_capability,
             },
@@ -421,7 +440,7 @@ class NativeTarProvider:
                 for p in sorted(packages)
                 if package_archives[p].get("apk_payload")
             },
-            "archives": package_archives,
+            "archives": manifest_archives,
         }
         manifest_path = op_storage / "manifest.json"
         manifest_path.write_text(json.dumps(manifest_data, indent=2), encoding="utf-8")
